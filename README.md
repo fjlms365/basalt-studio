@@ -8,10 +8,11 @@ A lightweight, modern desktop launcher and manager for [Basalt](https://github.c
 
 ## Features / 核心功能
 
+- **零配置独立 Python 环境（开箱即用）**：无需用户本机预装特定版本 Python 或 `uv`。更新或首次启动新版 Basalt（v0.8.0+）时，若本机没有 `uv` 会自动下载独立版 `uv.exe`，并在引擎目录内通过 `uv sync` 自动创建完全隔离的 `.venv`（不污染系统环境变量）；内置环境体检与一键修复按钮。
 - **一键启停与重启模型（Win32 Job Object 托管）**：停止或退出时干净清理 `basalt.exe` 及后台 Python 子进程，彻底释放显存，不留僵尸进程。
 - **Basalt 引擎自动更新**：对接 GitHub Releases（`jesdga95/basalt`），支持可选下载加速代理前缀，带实时下载进度条、自动停服解压与配置迁移。
 - **傻瓜化场景预设**：内置 `主力平衡 512K (NVFP4 KV)`、`高精度稳妥 256K (INT8 KV)`、`极限超长 1M` 一键预设，不懂底层参数也能直接用。
-- **实时硬件监控**：实时展示 NVIDIA GPU 显存占用、温度、利用率与系统内存剩余，支持一键测试模型响应与 `tok/s`。
+- **实时硬件监控与运维**：实时展示 NVIDIA GPU 显存占用、温度、利用率与系统内存剩余，支持一键测试模型响应（`tok/s`）与一键清理服务端会话缓存（`POST /v1/cache/clear`）。
 - **动态看图 & 客户端联动**：一键开启 `vision: dynamic`（平时零额外显存），支持一键复制 OpenAI/Anthropic 兼容 API 地址、打开 Basalt 中文 Web 控制台、同步配置到 DeepSeek Harness。
 - **实时彩色日志 & 系统托盘常驻**：支持关闭窗口最小化到托盘或直接退出并释放显存（开机不自启，完全手动控制）。
 

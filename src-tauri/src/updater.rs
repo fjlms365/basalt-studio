@@ -1,4 +1,4 @@
-use crate::config::{app_data_dir, ensure_python_env, LauncherSettings};
+use crate::config::{app_data_dir, ensure_python_env_async, LauncherSettings};
 use futures_util::StreamExt;
 use serde::Serialize;
 use std::fs;
@@ -247,11 +247,8 @@ pub async fn download_and_install(
         .await
         .map_err(|e| e.to_string())??;
 
-    emit("migrating", 88, "正在自动初始化新版本 Python 依赖环境 (uv sync)...".into());
-    let env_target = target_dir.clone();
-    tokio::task::spawn_blocking(move || ensure_python_env(&env_target))
-        .await
-        .map_err(|e| e.to_string())??;
+    emit("migrating", 88, "正在自动初始化独立 Python 环境 (uv sync)...".into());
+    ensure_python_env_async(&target_dir, github_proxy, false).await?;
 
     emit("migrating", 95, "正在迁移专家缓存配置与预设...".into());
 

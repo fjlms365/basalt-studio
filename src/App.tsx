@@ -9,6 +9,7 @@ import {
   Copy,
   Cpu,
   Download,
+  Eraser,
   ExternalLink,
   FolderOpen,
   HardDrive,
@@ -17,6 +18,7 @@ import {
   RefreshCw,
   RotateCw,
   Settings,
+  ShieldCheck,
   Square,
   Terminal,
   Trash2,
@@ -24,6 +26,7 @@ import {
   Zap,
 } from "lucide-react";
 import type {
+  EnvDiagnostics,
   LauncherSettings,
   ModelInfo,
   SystemStatus,
@@ -75,6 +78,8 @@ export default function App() {
   const [updating, setUpdating] = useState(false);
   const [updateProg, setUpdateProg] = useState<UpdateProgress | null>(null);
   const [pinging, setPinging] = useState(false);
+  const [diag, setDiag] = useState<EnvDiagnostics | null>(null);
+  const [repairingEnv, setRepairingEnv] = useState(false);
 
   const logEndRef = useRef<HTMLDivElement>(null);
 
@@ -85,16 +90,18 @@ export default function App() {
 
   const refreshAll = async () => {
     try {
-      const [s, m, v, l] = await Promise.all([
+      const [s, m, v, l, d] = await Promise.all([
         invoke<LauncherSettings>("get_settings"),
         invoke<ModelInfo[]>("scan_local_models"),
         invoke<string>("get_installed_version"),
         invoke<string[]>("get_logs"),
+        invoke<EnvDiagnostics>("get_env_diagnostics"),
       ]);
       setSettings(s);
       setModels(m);
       setInstalledVer(v);
       setLogs(l);
+      setDiag(d);
     } catch (e) {
       notify(String(e), true);
     }
@@ -218,6 +225,31 @@ export default function App() {
       notify(String(e), true);
     } finally {
       setPinging(false);
+    }
+  };
+
+  const handleClearCache = async () => {
+    try {
+      const msg = await invoke<string>("clear_server_cache");
+      notify(msg);
+    } catch (e) {
+      notify(String(e), true);
+    }
+  };
+
+  const handleRepairEnv = async () => {
+    setRepairingEnv(true);
+    try {
+      if (settings) {
+        await invoke("save_launcher_settings", { settings });
+      }
+      const msg = await invoke<string>("repair_python_env");
+      notify(msg);
+      await refreshAll();
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setRepairingEnv(false);
     }
   };
 
@@ -368,6 +400,14 @@ export default function App() {
                 </button>
                 <button
                   className="btn sm"
+                  disabled={!isReady}
+                  onClick={handleClearCache}
+                  title="清空 Basalt 内存与 SSD 会话缓存（v0.8.0+）"
+                >
+                  <Eraser size={14} /> 清缓存
+                </button>
+                <button
+                  className="btn sm"
                   onClick={() => {
                     navigator.clipboard.writeText(apiUrl);
                     notify(`已复制 API 地址：${apiUrl}`);
@@ -380,10 +420,40 @@ export default function App() {
                   disabled={!isReady}
                   onClick={() => openUrl(consoleUrl)}
                 >
-                  <ExternalLink size={14} /> 打开中文控制台
+                  <ExternalLink size={14} /> 中文控制台
                 </button>
               </div>
             </div>
+
+            {diag && !diag.engineExists && (
+              <div
+                className="card"
+                style={{
+                  borderColor: "rgba(56, 189, 248, 0.45)",
+                  background: "rgba(56, 189, 248, 0.08)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 16,
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: 14.5, fontWeight: 650 }}>欢迎使用 Basalt Studio！</div>
+                  <div className="page-desc" style={{ marginTop: 4 }}>
+                    当前目录未检测到 Basalt 引擎。点击右侧按钮即可一键下载最新版引擎，并自动创建独立 Python 依赖环境（无需本机手动装 Python）。
+                  </div>
+                </div>
+                <button
+                  className="btn primary sm"
+                  onClick={() => {
+                    setTab("updater");
+                    handleCheckUpdate();
+                  }}
+                >
+                  <Download size={14} /> 一键下载引擎
+                </button>
+              </div>
+            )}
 
             {/* Hero Control */}
             <div className="hero-card">
@@ -757,6 +827,40 @@ export default function App() {
                 </>
               )}
             </div>
+
+            {diag && (
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <div className="header-bar">
+                  <div style={{ fontSize: 15, fontWeight: 650, display: "flex", alignItems: "center", gap: 8 }}>
+                    <ShieldCheck size={16} color="#38bdf8" /> 运行环境自检（零配置兼容任何电脑）
+                  </div>
+                  <button
+                    className="btn sm"
+                    disabled={repairingEnv || !diag.engineExists}
+                    onClick={handleRepairEnv}
+                  >
+                    <RefreshCw size={14} /> {repairingEnv ? "正在同步依赖..." : "一键修复 / 重建 Python 依赖"}
+                  </button>
+                </div>
+                <div className="hero-tags">
+                  <span className={`pill ${diag.engineExists ? "green" : "amber"}`}>
+                    Basalt 引擎：{diag.engineExists ? "已就绪" : "未找到"}
+                  </span>
+                  <span className={`pill ${diag.modelExists ? "green" : "amber"}`}>
+                    模型文件：{diag.modelExists ? "已就绪" : "未找到"}
+                  </span>
+                  <span className={`pill ${diag.venvReady ? "green" : "amber"}`}>
+                    独立 Python 环境 (.venv)：{diag.venvReady ? "已就绪" : "待自动同步"}
+                  </span>
+                  <span className={`pill ${diag.uvReady ? "green" : "cyan"}`}>
+                    uv 管理器：{diag.uvReady ? "已就绪" : "未安装（需要时自动下载独立版）"}
+                  </span>
+                </div>
+                <div className="field-hint">
+                  Basalt Studio 会为每个引擎目录自动维护独立的 .venv（若本机未装 uv 或 Python，会自动下载轻量独立版 uv 并隔离拉取 Python ≥3.12），完全不污染系统环境变量。
+                </div>
+              </div>
+            )}
           </>
         )}
 

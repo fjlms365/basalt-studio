@@ -65,3 +65,12 @@ export interface UpdateProgress {
   percent: number;
   message: string;
 }
+
+export interface EnvDiagnostics {
+  engineExists: boolean;
+  modelExists: boolean;
+  venvReady: boolean;
+  venvPython: string | null;
+  uvReady: boolean;
+  uvPath: string | null;
+}

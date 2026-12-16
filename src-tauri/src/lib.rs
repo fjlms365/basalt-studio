@@ -3,9 +3,13 @@ mod metrics;
 mod process;
 mod updater;
 
-use config::{load_settings, save_settings, scan_models, sync_to_dsh, LauncherSettings, ModelInfo};
+use config::{
+    check_env_diagnostics, ensure_python_env_async, find_basalt_python, load_settings,
+    save_settings, scan_models, sync_to_dsh, EnvDiagnostics, LauncherSettings, ModelInfo,
+};
 use metrics::{collect_status, SystemStatus};
 use process::ProcessManager;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -54,9 +58,42 @@ async fn get_status(state: State<'_, AppState>) -> Result<SystemStatus, String> 
 }
 
 #[tauri::command]
-fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn get_env_diagnostics(state: State<'_, AppState>) -> EnvDiagnostics {
     let settings = state.settings.lock().unwrap().clone();
-    // Stop any external instance occupying the same GPU/port first if needed
+    check_env_diagnostics(&settings)
+}
+
+#[tauri::command]
+async fn repair_python_env(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let settings = state.settings.lock().unwrap().clone();
+    let engine_dir = PathBuf::from(&settings.engine_dir);
+    if !engine_dir.is_dir() {
+        return Err(format!("引擎目录不存在: {}", settings.engine_dir));
+    }
+    state.proc_mgr.lock().unwrap().push_log(
+        Some(&app),
+        "[studio] 正在重建独立 Python 依赖环境 (uv sync)...".into(),
+    );
+    let py = ensure_python_env_async(&engine_dir, &settings.github_proxy, true).await?;
+    let msg = format!("Python 独立环境就绪: {}", py.display());
+    state.proc_mgr.lock().unwrap().push_log(Some(&app), format!("[studio] {}", msg));
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn start_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let settings = state.settings.lock().unwrap().clone();
+    let engine_dir = PathBuf::from(&settings.engine_dir);
+
+    // Zero-config guarantee: if the engine dir lacks a .venv, auto-bootstrap uv + isolated Python
+    if engine_dir.is_dir() && find_basalt_python(&engine_dir).is_none() {
+        state.proc_mgr.lock().unwrap().push_log(
+            Some(&app),
+            "[studio] 检测到当前引擎目录缺少独立 Python 环境，正在自动准备 uv 并同步依赖...".into(),
+        );
+        ensure_python_env_async(&engine_dir, &settings.github_proxy, false).await?;
+    }
+
     let mut mgr = state.proc_mgr.lock().unwrap();
     mgr.start(&app, &settings)
 }
@@ -80,6 +117,10 @@ async fn restart_basalt(app: AppHandle, state: State<'_, AppState>) -> Result<()
     }
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
     let settings = state.settings.lock().unwrap().clone();
+    let engine_dir = PathBuf::from(&settings.engine_dir);
+    if engine_dir.is_dir() && find_basalt_python(&engine_dir).is_none() {
+        ensure_python_env_async(&engine_dir, &settings.github_proxy, false).await?;
+    }
     let mut mgr = state.proc_mgr.lock().unwrap();
     mgr.start(&app, &settings)
 }
@@ -141,6 +182,28 @@ async fn install_basalt_update(
 fn sync_dsh_config(state: State<'_, AppState>) -> Result<String, String> {
     let settings = state.settings.lock().unwrap().clone();
     sync_to_dsh(&settings)
+}
+
+#[tauri::command]
+async fn clear_server_cache(state: State<'_, AppState>) -> Result<String, String> {
+    let port = state.settings.lock().unwrap().port;
+    let url = format!("http://127.0.0.1:{}/v1/cache/clear", port);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .post(&url)
+        .send()
+        .await
+        .map_err(|e| format!("清理缓存失败: {}", e))?;
+
+    if resp.status().is_success() {
+        Ok("已清空内存与磁盘会话缓存".into())
+    } else {
+        Err(format!("清理缓存返回状态 {}（需 Basalt v0.8.0+）", resp.status()))
+    }
 }
 
 #[tauri::command]
@@ -288,6 +351,8 @@ pub fn run() {
             save_launcher_settings,
             scan_local_models,
             get_installed_version,
+            get_env_diagnostics,
+            repair_python_env,
             get_status,
             start_basalt,
             stop_basalt,
@@ -297,6 +362,7 @@ pub fn run() {
             check_basalt_update,
             install_basalt_update,
             sync_dsh_config,
+            clear_server_cache,
             ping_model,
         ])
         .run(tauri::generate_context!())

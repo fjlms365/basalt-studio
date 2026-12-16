@@ -168,8 +168,42 @@ pub fn find_basalt_python(engine_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvDiagnostics {
+    pub engine_exists: bool,
+    pub model_exists: bool,
+    pub venv_ready: bool,
+    pub venv_python: Option<String>,
+    pub uv_ready: bool,
+    pub uv_path: Option<String>,
+}
+
+pub fn check_env_diagnostics(settings: &LauncherSettings) -> EnvDiagnostics {
+    let engine_dir = PathBuf::from(&settings.engine_dir);
+    let engine_exists = engine_dir.join("bin").join("basalt.exe").is_file();
+    let model_exists = PathBuf::from(&settings.model_path).is_file();
+    let venv_py = find_basalt_python(&engine_dir);
+    let uv = find_uv_executable();
+
+    EnvDiagnostics {
+        engine_exists,
+        model_exists,
+        venv_ready: venv_py.is_some(),
+        venv_python: venv_py.map(|p| p.to_string_lossy().to_string()),
+        uv_ready: uv.is_some(),
+        uv_path: uv.map(|p| p.to_string_lossy().to_string()),
+    }
+}
+
 fn find_uv_executable() -> Option<PathBuf> {
-    // Try PATH first
+    // 1. Check Studio's own bootstrapped uv.exe first (works on any machine)
+    let studio_uv = app_data_dir().join("bin").join("uv.exe");
+    if studio_uv.is_file() {
+        return Some(studio_uv);
+    }
+
+    // 2. Try PATH
     let mut probe = Command::new("uv");
     probe.arg("--version");
     #[cfg(windows)]
@@ -178,15 +212,15 @@ fn find_uv_executable() -> Option<PathBuf> {
         return Some(PathBuf::from("uv"));
     }
 
-    // Check common Windows install locations for uv
+    // 3. Check common Windows install locations for uv
     let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
     let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let candidates = [
         format!("{}\\.local\\bin\\uv.exe", user_profile),
         format!("{}\\.cargo\\bin\\uv.exe", user_profile),
+        format!("{}\\Programs\\Python\\Python313\\Scripts\\uv.exe", local_app),
         format!("{}\\Programs\\Python\\Python312\\Scripts\\uv.exe", local_app),
         format!("{}\\Programs\\Python\\Python311\\Scripts\\uv.exe", local_app),
-        format!("{}\\Programs\\Python\\Python313\\Scripts\\uv.exe", local_app),
     ];
     for c in candidates {
         let p = PathBuf::from(c);
@@ -197,19 +231,94 @@ fn find_uv_executable() -> Option<PathBuf> {
     None
 }
 
-/// Ensure the Basalt engine directory has a ready `.venv` with all dependencies installed.
-pub fn ensure_python_env(engine_dir: &Path) -> Result<PathBuf, String> {
-    if let Some(py) = find_basalt_python(engine_dir) {
-        return Ok(py);
+/// Download standalone uv.exe into %LOCALAPPDATA%\BasaltStudio\bin\uv.exe if not installed on the user's PC.
+pub async fn ensure_uv_available(github_proxy: &str) -> Result<PathBuf, String> {
+    if let Some(uv) = find_uv_executable() {
+        return Ok(uv);
     }
 
-    let has_pyproject = engine_dir.join("pyproject.toml").is_file();
-    let has_req = engine_dir.join("requirements.txt").is_file();
+    let raw_url = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip";
+    let url = if github_proxy.trim().is_empty() {
+        raw_url.to_string()
+    } else {
+        format!("{}/{}", github_proxy.trim().trim_end_matches('/'), raw_url)
+    };
 
-    if let Some(uv) = find_uv_executable() {
+    let client = reqwest::Client::builder()
+        .user_agent("BasaltStudio/0.3")
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("自动下载 uv 失败（可尝试在自动更新页填写 GitHub 加速前缀）: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("下载 uv 返回错误状态码: {}", resp.status()));
+    }
+
+    let bytes = resp.bytes().await.map_err(|e| format!("读取 uv 安装包失败: {}", e))?;
+    let bin_dir = app_data_dir().join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    let uv_dst = bin_dir.join("uv.exe");
+
+    let uv_dst_clone = uv_dst.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let reader = std::io::Cursor::new(bytes);
+        let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("uv.zip 损坏: {}", e))?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            if entry.name().ends_with("uv.exe") {
+                let mut out = fs::File::create(&uv_dst_clone).map_err(|e| e.to_string())?;
+                std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+        }
+        Err("uv 安装包中未找到 uv.exe".into())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(uv_dst)
+}
+
+/// Ensure the Basalt engine directory has an isolated `.venv` with all dependencies installed,
+/// automatically bootstrapping standalone `uv` + isolated Python if the user has neither installed.
+pub async fn ensure_python_env_async(
+    engine_dir: &Path,
+    github_proxy: &str,
+    force_rebuild: bool,
+) -> Result<PathBuf, String> {
+    if !force_rebuild {
+        if let Some(py) = find_basalt_python(engine_dir) {
+            return Ok(py);
+        }
+    } else {
+        let venv_dir = engine_dir.join(".venv");
+        if venv_dir.is_dir() {
+            let _ = fs::remove_dir_all(&venv_dir);
+        }
+    }
+
+    let uv = ensure_uv_available(github_proxy).await?;
+    let engine_owned = engine_dir.to_path_buf();
+
+    tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let has_pyproject = engine_owned.join("pyproject.toml").is_file();
+        let has_lock = engine_owned.join("uv.lock").is_file();
+        let has_req = engine_owned.join("requirements.txt").is_file();
+
         if has_pyproject {
             let mut cmd = Command::new(&uv);
-            cmd.current_dir(engine_dir).args(["sync"]);
+            cmd.current_dir(&engine_owned);
+            if has_lock {
+                cmd.args(["sync", "--locked"]);
+            } else {
+                cmd.args(["sync"]);
+            }
             #[cfg(windows)]
             cmd.creation_flags(CREATE_NO_WINDOW);
             let out = cmd.output().map_err(|e| format!("执行 uv sync 失败: {}", e))?;
@@ -219,13 +328,13 @@ pub fn ensure_python_env(engine_dir: &Path) -> Result<PathBuf, String> {
             }
         } else if has_req {
             let mut v = Command::new(&uv);
-            v.current_dir(engine_dir).args(["venv", ".venv", "--python", "3.12"]);
+            v.current_dir(&engine_owned).args(["venv", ".venv", "--python", ">=3.12"]);
             #[cfg(windows)]
             v.creation_flags(CREATE_NO_WINDOW);
             let _ = v.output();
 
             let mut inst = Command::new(&uv);
-            inst.current_dir(engine_dir).args([
+            inst.current_dir(&engine_owned).args([
                 "pip",
                 "install",
                 "--python",
@@ -240,30 +349,15 @@ pub fn ensure_python_env(engine_dir: &Path) -> Result<PathBuf, String> {
                 let err = String::from_utf8_lossy(&out.stderr);
                 return Err(format!("uv pip install 失败: {}", err.trim()));
             }
+        } else {
+            return Err("引擎目录中既没有 pyproject.toml 也没有 requirements.txt".into());
         }
-    } else if has_req {
-        let mut v = Command::new("python");
-        v.current_dir(engine_dir).args(["-m", "venv", ".venv"]);
-        #[cfg(windows)]
-        v.creation_flags(CREATE_NO_WINDOW);
-        let _ = v.output();
 
-        let pip = engine_dir.join(".venv").join("Scripts").join("pip.exe");
-        let mut inst = Command::new(&pip);
-        inst.current_dir(engine_dir).args(["install", "-r", "requirements.txt"]);
-        #[cfg(windows)]
-        inst.creation_flags(CREATE_NO_WINDOW);
-        let out = inst.output().map_err(|e| format!("pip install 失败: {}", e))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("pip install 失败: {}", err.trim()));
-        }
-    } else {
-        return Err("未找到 uv，请先安装 uv 并在引擎目录运行 `uv sync`".into());
-    }
-
-    find_basalt_python(engine_dir)
-        .ok_or_else(|| "Python 虚拟环境创建后仍未找到 .venv\\Scripts\\python.exe".into())
+        find_basalt_python(&engine_owned)
+            .ok_or_else(|| "Python 虚拟环境创建后仍未找到 .venv\\Scripts\\python.exe".into())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub fn scan_models(settings: &LauncherSettings) -> Vec<ModelInfo> {
