@@ -1,4 +1,4 @@
-use crate::config::{app_data_dir, LauncherSettings};
+use crate::config::{app_data_dir, ensure_python_env, LauncherSettings};
 use futures_util::StreamExt;
 use serde::Serialize;
 use std::fs;
@@ -247,7 +247,13 @@ pub async fn download_and_install(
         .await
         .map_err(|e| e.to_string())??;
 
-    emit("migrating", 92, "正在迁移专家缓存配置与预设...".into());
+    emit("migrating", 88, "正在自动初始化新版本 Python 依赖环境 (uv sync)...".into());
+    let env_target = target_dir.clone();
+    tokio::task::spawn_blocking(move || ensure_python_env(&env_target))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    emit("migrating", 95, "正在迁移专家缓存配置与预设...".into());
 
     // Migrate custom expert profiles (*.prof) and .basalt-runtime if present
     let old_path = Path::new(old_engine_dir);

@@ -1,4 +1,4 @@
-use crate::config::{find_basalt_python, write_basalt_config, LauncherSettings};
+use crate::config::{ensure_python_env, find_basalt_python, write_basalt_config, LauncherSettings};
 use chrono::Local;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
@@ -142,13 +142,28 @@ impl ProcessManager {
 
         let cfg_path = write_basalt_config(settings)?;
 
+        let py_path = match find_basalt_python(&engine_dir) {
+            Some(p) => Some(p),
+            None => {
+                let ts = Local::now().format("%H:%M:%S");
+                self.push_log(
+                    Some(app),
+                    format!(
+                        "[studio {}] 检测到引擎目录缺少 Python 依赖环境，正在自动执行 uv sync...",
+                        ts
+                    ),
+                );
+                Some(ensure_python_env(&engine_dir)?)
+            }
+        };
+
         let mut cmd = Command::new(&basalt_exe);
         cmd.current_dir(&engine_dir)
             .arg("serve")
             .arg("--config")
             .arg(&cfg_path);
 
-        if let Some(py) = find_basalt_python(&engine_dir) {
+        if let Some(py) = py_path {
             cmd.arg("--python").arg(py);
         }
 
