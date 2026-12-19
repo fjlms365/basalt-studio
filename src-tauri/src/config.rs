@@ -244,11 +244,7 @@ pub async fn ensure_uv_available(github_proxy: &str) -> Result<PathBuf, String> 
         format!("{}/{}", github_proxy.trim().trim_end_matches('/'), raw_url)
     };
 
-    let client = reqwest::Client::builder()
-        .user_agent("BasaltStudio/0.3")
-        .timeout(std::time::Duration::from_secs(180))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::updater::build_http_client(180, github_proxy.trim().is_empty())?;
 
     let resp = client
         .get(&url)

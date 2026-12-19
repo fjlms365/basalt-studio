@@ -2,7 +2,7 @@ use crate::config::{app_data_dir, ensure_python_env_async, LauncherSettings};
 use futures_util::StreamExt;
 use serde::Serialize;
 use std::fs;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +15,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-const PARALLEL_CHUNKS: u64 = 8;
+const PARALLEL_CHUNKS: u64 = 4;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +44,87 @@ pub struct MirrorResult {
     pub label: String,
     pub prefix: String,
     pub latency_ms: Option<u64>,
+}
+
+/// Detect active Windows system HTTP proxy (e.g., Clash/v2rayN on 127.0.0.1:7890).
+pub fn detect_windows_proxy() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let mut c1 = Command::new("reg");
+        c1.args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            "ProxyEnable",
+        ]);
+        c1.creation_flags(CREATE_NO_WINDOW);
+        let out1 = c1.output().ok()?;
+        let s1 = String::from_utf8_lossy(&out1.stdout);
+        if !s1.contains("0x1") {
+            return None;
+        }
+
+        let mut c2 = Command::new("reg");
+        c2.args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            "ProxyServer",
+        ]);
+        c2.creation_flags(CREATE_NO_WINDOW);
+        let out2 = c2.output().ok()?;
+        let s2 = String::from_utf8_lossy(&out2.stdout);
+        for line in s2.lines() {
+            if line.contains("ProxyServer") {
+                if let Some(val) = line.split_whitespace().last() {
+                    let v = val.trim();
+                    if v.is_empty() {
+                        return None;
+                    }
+                    // Handle "http=127.0.0.1:7890;https=..." or plain "127.0.0.1:7890"
+                    let addr = if v.contains('=') {
+                        v.split(';')
+                            .find_map(|part| {
+                                let part = part.trim();
+                                part.strip_prefix("https=").or_else(|| part.strip_prefix("http="))
+                            })
+                            .unwrap_or(v)
+                    } else {
+                        v
+                    };
+                    if addr.starts_with("http://") || addr.starts_with("https://") || addr.starts_with("socks") {
+                        return Some(addr.to_string());
+                    } else {
+                        return Some(format!("http://{}", addr));
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn build_http_client(timeout_secs: u64, use_system_proxy: bool) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent("BasaltStudio/0.4.1")
+        .connect_timeout(std::time::Duration::from_secs(12))
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+
+    if use_system_proxy {
+        if let Some(proxy_url) = detect_windows_proxy() {
+            if let Ok(p) = reqwest::Proxy::all(&proxy_url) {
+                builder = builder.proxy(p);
+            }
+        }
+    } else {
+        builder = builder.no_proxy();
+    }
+
+    builder.build().map_err(|e| e.to_string())
 }
 
 pub fn detect_installed_version(engine_dir: &str) -> String {
@@ -101,11 +182,7 @@ fn parse_semver(v: &str) -> (u32, u32, u32) {
 
 pub async fn check_update(settings: &LauncherSettings) -> Result<UpdateInfo, String> {
     let current = detect_installed_version(&settings.engine_dir);
-    let client = reqwest::Client::builder()
-        .user_agent("BasaltStudio/0.4")
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = build_http_client(15, true)?;
 
     let resp = client
         .get("https://api.github.com/repos/jesdga95/basalt/releases/latest")
@@ -168,14 +245,14 @@ pub async fn check_update(settings: &LauncherSettings) -> Result<UpdateInfo, Str
     })
 }
 
-/// Race common GitHub mirrors + direct connection and return sorted latencies.
+/// Race common GitHub mirrors + direct (with system proxy if enabled) against a real Release file header.
 pub async fn probe_mirrors() -> Vec<MirrorResult> {
     let candidates = [
-        ("直连 GitHub", ""),
-        ("gh-proxy.com", "https://gh-proxy.com"),
+        ("直连 GitHub（自动走系统代理）", ""),
         ("ghfast.top", "https://ghfast.top"),
+        ("gh-proxy.com", "https://gh-proxy.com"),
         ("ghproxy.net", "https://ghproxy.net"),
-        ("v6.gh-proxy.com", "https://v6.gh-proxy.com"),
+        ("gh.llkk.cc", "https://gh.llkk.cc"),
     ];
 
     let test_target = "https://github.com/jesdga95/basalt/raw/main/LICENSE";
@@ -184,21 +261,27 @@ pub async fn probe_mirrors() -> Vec<MirrorResult> {
     for (label, prefix) in candidates {
         let label_s = label.to_string();
         let prefix_s = prefix.to_string();
+        let use_sys_proxy = prefix.is_empty();
         let url = if prefix.is_empty() {
             test_target.to_string()
         } else {
             format!("{}/{}", prefix, test_target)
         };
         handles.push(tokio::spawn(async move {
-            let client = reqwest::Client::builder()
-                .user_agent("BasaltStudio/0.4")
-                .timeout(std::time::Duration::from_secs(4))
-                .build();
+            let client = build_http_client(4, use_sys_proxy);
             let latency_ms = match client {
                 Ok(c) => {
                     let t0 = Instant::now();
                     match c.get(&url).send().await {
-                        Ok(r) if r.status().is_success() => Some(t0.elapsed().as_millis() as u64),
+                        Ok(r) if r.status().is_success() => {
+                            let body = r.text().await.unwrap_or_default();
+                            // Ensure the mirror actually returned the MIT LICENSE, not an HTML error page
+                            if body.contains("MIT License") {
+                                Some(t0.elapsed().as_millis() as u64)
+                            } else {
+                                None
+                            }
+                        }
                         _ => None,
                     }
                 }
@@ -230,6 +313,29 @@ fn apply_proxy(url: &str, github_proxy: &str) -> String {
     }
 }
 
+fn verify_zip_header(zip_path: &Path, expected_size: Option<u64>) -> Result<(), String> {
+    let meta = fs::metadata(zip_path).map_err(|e| format!("无法读取下载文件: {}", e))?;
+    if meta.len() < 1024 {
+        return Err("下载文件过小，镜像可能返回了错误页面".into());
+    }
+    if let Some(exp) = expected_size {
+        if exp > 0 && meta.len() != exp {
+            return Err(format!(
+                "文件大小不完整（实收 {} 字节，预期 {} 字节），下载可能被中断",
+                meta.len(),
+                exp
+            ));
+        }
+    }
+    let mut f = fs::File::open(zip_path).map_err(|e| e.to_string())?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if &magic != b"PK\x03\x04" {
+        return Err("下载内容不是有效的 ZIP 压缩包（加速镜像可能返回了限流/网页提示，请切换其他线路或开启代理重试）".into());
+    }
+    Ok(())
+}
+
 async fn download_parallel(
     app: &AppHandle,
     client: &reqwest::Client,
@@ -237,7 +343,6 @@ async fn download_parallel(
     zip_path: &Path,
     total: u64,
 ) -> Result<(), String> {
-    // Pre-allocate destination file
     {
         let f = fs::File::create(zip_path).map_err(|e| e.to_string())?;
         f.set_len(total).map_err(|e| e.to_string())?;
@@ -252,7 +357,6 @@ async fn download_parallel(
     let downloaded = Arc::new(AtomicU64::new(0));
     let start_time = Instant::now();
 
-    // Progress reporter task
     let done_flag = Arc::new(AtomicU64::new(0));
     let dl_reporter = Arc::clone(&downloaded);
     let flag_reporter = Arc::clone(&done_flag);
@@ -271,7 +375,7 @@ async fn download_parallel(
                     stage: "downloading".into(),
                     percent: pct,
                     message: format!(
-                        "8 线程高速下载：{:.1} / {:.1} MB · {:.1} MB/s",
+                        "4 线程并发下载：{:.1} / {:.1} MB · {:.2} MB/s",
                         dl as f64 / 1_048_576.0,
                         total as f64 / 1_048_576.0,
                         speed_mb
@@ -290,38 +394,80 @@ async fn download_parallel(
             break;
         }
         let end = ((i + 1) * chunk_size - 1).min(total - 1);
+        let expected_len = end - start + 1;
         let client_c = client.clone();
         let url_c = url.to_string();
         let file_c = Arc::clone(&file);
         let dl_c = Arc::clone(&downloaded);
 
         tasks.push(tokio::spawn(async move {
-            let range_hdr = format!("bytes={}-{}", start, end);
-            let resp = client_c
-                .get(&url_c)
-                .header(reqwest::header::RANGE, range_hdr)
-                .send()
-                .await
-                .map_err(|e| format!("分片 {} 下载失败: {}", i, e))?;
-
-            if !(resp.status().is_success() || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT) {
-                return Err(format!("分片 {} 状态码异常: {}", i, resp.status()));
-            }
-
-            let mut offset = start;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|e| format!("分片 {} 中断: {}", i, e))?;
+            let mut last_err = String::new();
+            for attempt in 0..3 {
+                let range_hdr = format!("bytes={}-{}", start, end);
+                let resp = match client_c
+                    .get(&url_c)
+                    .header(reqwest::header::RANGE, range_hdr)
+                    .send()
+                    .await
                 {
-                    let mut f = file_c.lock().map_err(|_| "文件锁异常".to_string())?;
-                    f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-                    f.write_all(&bytes).map_err(|e| e.to_string())?;
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = format!("分片 {} 网络错误: {}", i, e);
+                        continue;
+                    }
+                };
+
+                // STRICT: MUST be 206 Partial Content! If server returns 200 OK, it ignored Range!
+                if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Err(format!("NO_RANGE: 服务器返回 {} 而非 206", resp.status()));
                 }
-                let n = bytes.len() as u64;
-                offset += n;
-                dl_c.fetch_add(n, Ordering::Relaxed);
+
+                let mut offset = start;
+                let mut written_this_attempt: u64 = 0;
+                let mut stream = resp.bytes_stream();
+                let mut stream_err = None;
+
+                while let Some(chunk) = stream.next().await {
+                    match chunk {
+                        Ok(bytes) => {
+                            let n = bytes.len() as u64;
+                            if written_this_attempt + n > expected_len {
+                                stream_err = Some("分片超出预期长度".to_string());
+                                break;
+                            }
+                            {
+                                let mut f = file_c.lock().map_err(|_| "文件锁异常".to_string())?;
+                                f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                                f.write_all(&bytes).map_err(|e| e.to_string())?;
+                            }
+                            offset += n;
+                            written_this_attempt += n;
+                            dl_c.fetch_add(n, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            stream_err = Some(format!("分片 {} 中断: {}", i, e));
+                            break;
+                        }
+                    }
+                }
+
+                if stream_err.is_none() && written_this_attempt == expected_len {
+                    return Ok(());
+                }
+
+                // Roll back progress counter for this failed attempt before retrying
+                dl_c.fetch_sub(written_this_attempt, Ordering::Relaxed);
+                last_err = stream_err.unwrap_or_else(|| {
+                    format!(
+                        "分片 {} 不完整（{} / {}）",
+                        i, written_this_attempt, expected_len
+                    )
+                });
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                }
             }
-            Ok::<(), String>(())
+            Err(last_err)
         }));
     }
 
@@ -346,9 +492,11 @@ async fn download_parallel(
     let _ = reporter.await;
 
     if let Some(err) = first_err {
+        let _ = fs::remove_file(zip_path);
         return Err(err);
     }
-    Ok(())
+
+    verify_zip_header(zip_path, Some(total))
 }
 
 async fn download_single(
@@ -393,7 +541,7 @@ async fn download_single(
                     stage: "downloading".into(),
                     percent: pct,
                     message: format!(
-                        "正在下载 {:.1} / {:.1} MB · {:.1} MB/s",
+                        "正在下载 {:.1} / {:.1} MB · {:.2} MB/s",
                         downloaded as f64 / 1_048_576.0,
                         total as f64 / 1_048_576.0,
                         speed_mb
@@ -402,7 +550,9 @@ async fn download_single(
             );
         }
     }
-    Ok(())
+    drop(file);
+
+    verify_zip_header(zip_path, if total > 0 { Some(total) } else { None })
 }
 
 pub async fn download_and_install(
@@ -416,6 +566,7 @@ pub async fn download_and_install(
         return Err("未找到 Windows x64 安装包下载地址".into());
     }
 
+    let using_mirror = !github_proxy.trim().is_empty();
     let final_url = apply_proxy(download_url, github_proxy);
 
     let emit = |stage: &str, percent: u32, message: String| {
@@ -429,56 +580,60 @@ pub async fn download_and_install(
         );
     };
 
-    emit("downloading", 0, format!("正在连接并探测分片加速 ({})...", tag_name));
+    emit("downloading", 0, format!("正在连接并检测分片支持 ({})...", tag_name));
 
-    let client = reqwest::Client::builder()
-        .user_agent("BasaltStudio/0.4")
-        .timeout(std::time::Duration::from_secs(600))
-        .build()
-        .map_err(|e| e.to_string())?;
+    // Direct GitHub automatically uses Windows system proxy (e.g. Clash/VPN); domestic mirrors bypass proxy
+    let client = build_http_client(600, !using_mirror)?;
 
     let tmp_dir = app_data_dir().join("downloads");
     fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
     let zip_path = tmp_dir.join(format!("basalt-{}-windows-x64.zip", tag_name));
+    let _ = fs::remove_file(&zip_path);
 
-    // Probe HEAD for Content-Length & Range support (follow redirects so we hit final CDN URL!)
+    // Probe with a tiny 1-byte Range GET (more reliable than HEAD, proves 206 support & ZIP magic!)
     let mut use_parallel = false;
     let mut total_size = 0u64;
-    let mut resolved_url = final_url.clone();
 
-    if let Ok(head) = client.head(&final_url).send().await {
-        if head.status().is_success() {
-            resolved_url = head.url().to_string();
-            let supports_range = head
+    if let Ok(probe) = client
+        .get(&final_url)
+        .header(reqwest::header::RANGE, "bytes=0-3")
+        .send()
+        .await
+    {
+        if probe.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            if let Some(cr) = probe
                 .headers()
-                .get(reqwest::header::ACCEPT_RANGES)
+                .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
-                .map(|s| s.eq_ignore_ascii_case("bytes"))
-                .unwrap_or(false);
-            let len = head
-                .headers()
-                .get(reqwest::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            if supports_range && len > 4 * 1024 * 1024 {
-                use_parallel = true;
-                total_size = len;
+            {
+                if let Some(total_str) = cr.split('/').nth(1) {
+                    if let Ok(len) = total_str.trim().parse::<u64>() {
+                        if let Ok(magic) = probe.bytes().await {
+                            if magic.len() >= 4 && &magic[0..4] == b"PK\x03\x04" && len > 4 * 1024 * 1024 {
+                                use_parallel = true;
+                                total_size = len;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
     if use_parallel {
-        if let Err(_e) = download_parallel(app, &client, &resolved_url, &zip_path, total_size).await {
-            // Fallback to single stream cleanly if any proxy rejects Range requests
-            emit("downloading", 5, "分片模式被镜像拒绝，自动切回单流下载...".into());
+        if let Err(e) = download_parallel(app, &client, &final_url, &zip_path, total_size).await {
+            emit(
+                "downloading",
+                5,
+                format!("分片下载异常（{}），自动切换单流校验下载...", e),
+            );
             download_single(app, &client, &final_url, &zip_path).await?;
         }
     } else {
         download_single(app, &client, &final_url, &zip_path).await?;
     }
 
-    emit("extracting", 80, "下载完成，正在解压新版本...".into());
+    emit("extracting", 80, "校验通过，正在解压新版本...".into());
 
     let engines_root = app_data_dir().join("engines");
     fs::create_dir_all(&engines_root).map_err(|e| e.to_string())?;

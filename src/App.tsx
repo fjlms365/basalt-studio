@@ -806,7 +806,7 @@ export default function App() {
 
               <div className="field">
                 <div className="header-bar" style={{ marginBottom: 4 }}>
-                  <label>下载加速线路（内置 8 线程分片高速下载 + 自动加速 PyPI）</label>
+                  <label>下载加速线路（4 线程严格校验下载 · 直连自动走系统代理）</label>
                   <button
                     className="btn sm"
                     disabled={probingMirrors || updating}
@@ -819,10 +819,11 @@ export default function App() {
                   {(mirrors.length > 0
                     ? mirrors
                     : [
-                        { label: "直连 GitHub", prefix: "", latencyMs: null },
-                        { label: "gh-proxy.com", prefix: "https://gh-proxy.com", latencyMs: null },
+                        { label: "直连 GitHub（自动走系统代理）", prefix: "", latencyMs: null },
                         { label: "ghfast.top", prefix: "https://ghfast.top", latencyMs: null },
+                        { label: "gh-proxy.com", prefix: "https://gh-proxy.com", latencyMs: null },
                         { label: "ghproxy.net", prefix: "https://ghproxy.net", latencyMs: null },
+                        { label: "gh.llkk.cc", prefix: "https://gh.llkk.cc", latencyMs: null },
                       ]
                   ).map((m) => {
                     const selected = settings.githubProxy.trim() === m.prefix;
