@@ -298,6 +298,29 @@ export default function App() {
     }
   };
 
+  const handleInstallLocalZip = async () => {
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "Basalt 安装包", extensions: ["zip"] }],
+    });
+    if (typeof selected !== "string") return;
+    setUpdating(true);
+    setUpdateProg({ stage: "extracting", percent: 10, message: "正在读取本地安装包..." });
+    try {
+      const newDir = await invoke<string>("install_local_basalt_zip", {
+        zipPath: selected,
+        autoRestart: true,
+      });
+      notify("本地安装包导入并配置完成！");
+      await refreshAll();
+      setSettings((s) => (s ? { ...s, engineDir: newDir } : s));
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setUpdating(false);
+    }
+  };
+
   const handleInstallUpdate = async () => {
     if (!updateInfo) return;
     setUpdating(true);
@@ -785,9 +808,14 @@ export default function App() {
                 <div className="page-title">Basalt 自动更新</div>
                 <div className="page-desc">从 GitHub (jesdga95/basalt) 检测并一键更新 Windows x64 引擎，自动保留配置</div>
               </div>
-              <button className="btn primary" disabled={checkingUpdate || updating} onClick={handleCheckUpdate}>
-                <RefreshCw size={15} /> {checkingUpdate ? "检测中..." : "检查更新"}
-              </button>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="btn" disabled={updating} onClick={handleInstallLocalZip}>
+                  <FolderOpen size={15} /> 导入本地 .zip
+                </button>
+                <button className="btn primary" disabled={checkingUpdate || updating} onClick={handleCheckUpdate}>
+                  <RefreshCw size={15} /> {checkingUpdate ? "检测中..." : "检查更新"}
+                </button>
+              </div>
             </div>
 
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -820,10 +848,8 @@ export default function App() {
                     ? mirrors
                     : [
                         { label: "直连 GitHub（自动走系统代理）", prefix: "", latencyMs: null },
-                        { label: "ghfast.top", prefix: "https://ghfast.top", latencyMs: null },
                         { label: "gh-proxy.com", prefix: "https://gh-proxy.com", latencyMs: null },
-                        { label: "ghproxy.net", prefix: "https://ghproxy.net", latencyMs: null },
-                        { label: "gh.llkk.cc", prefix: "https://gh.llkk.cc", latencyMs: null },
+                        { label: "gh-proxy.org", prefix: "https://gh-proxy.org", latencyMs: null },
                       ]
                   ).map((m) => {
                     const selected = settings.githubProxy.trim() === m.prefix;

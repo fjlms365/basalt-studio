@@ -249,10 +249,8 @@ pub async fn check_update(settings: &LauncherSettings) -> Result<UpdateInfo, Str
 pub async fn probe_mirrors() -> Vec<MirrorResult> {
     let candidates = [
         ("直连 GitHub（自动走系统代理）", ""),
-        ("ghfast.top", "https://ghfast.top"),
         ("gh-proxy.com", "https://gh-proxy.com"),
-        ("ghproxy.net", "https://ghproxy.net"),
-        ("gh.llkk.cc", "https://gh.llkk.cc"),
+        ("gh-proxy.org", "https://gh-proxy.org"),
     ];
 
     let test_target = "https://github.com/jesdga95/basalt/raw/main/LICENSE";
@@ -673,6 +671,73 @@ pub async fn download_and_install(
     let _ = fs::remove_file(&zip_path);
     emit("done", 100, format!("已成功更新至 Basalt {}！", tag_name));
 
+    Ok(target_dir.to_string_lossy().to_string())
+}
+
+/// Install a locally downloaded basalt-*-windows-x64.zip directly (for IDM / browser downloads).
+pub async fn install_from_local_zip(
+    app: &AppHandle,
+    old_engine_dir: &str,
+    zip_file: &str,
+    github_proxy: &str,
+) -> Result<String, String> {
+    let zip_path = PathBuf::from(zip_file);
+    verify_zip_header(&zip_path, None)?;
+
+    let emit = |stage: &str, percent: u32, message: String| {
+        let _ = app.emit(
+            "update-progress",
+            UpdateProgress {
+                stage: stage.into(),
+                percent,
+                message,
+            },
+        );
+    };
+
+    let stem = zip_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("basalt-local")
+        .to_string();
+
+    emit("extracting", 30, format!("正在解压本地安装包 {}...", stem));
+
+    let engines_root = app_data_dir().join("engines");
+    fs::create_dir_all(&engines_root).map_err(|e| e.to_string())?;
+    let target_dir = engines_root.join(&stem);
+    if target_dir.exists() {
+        let _ = fs::remove_dir_all(&target_dir);
+    }
+    fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+
+    let zip_clone = zip_path.clone();
+    let target_clone = target_dir.clone();
+    tokio::task::spawn_blocking(move || extract_zip_flattened(&zip_clone, &target_clone))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    emit("migrating", 75, "正在自动初始化独立 Python 环境 (uv sync)...".into());
+    ensure_python_env_async(&target_dir, github_proxy, false).await?;
+
+    emit("migrating", 92, "正在迁移专家缓存配置...".into());
+    let old_path = Path::new(old_engine_dir);
+    let old_prof_dir = old_path.join("data").join("profiles");
+    let new_prof_dir = target_dir.join("data").join("profiles");
+    if old_prof_dir.is_dir() && new_prof_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&old_prof_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.contains("deepseek") || name.contains("studio") {
+                        let _ = fs::copy(&p, new_prof_dir.join(name));
+                    }
+                }
+            }
+        }
+    }
+
+    emit("done", 100, format!("本地安装包导入成功：{}", stem));
     Ok(target_dir.to_string_lossy().to_string())
 }
 

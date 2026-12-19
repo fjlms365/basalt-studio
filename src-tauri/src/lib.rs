@@ -17,8 +17,8 @@ use tauri::{
     AppHandle, Manager, State, WindowEvent,
 };
 use updater::{
-    check_update, detect_installed_version, download_and_install, probe_mirrors, MirrorResult,
-    UpdateInfo,
+    check_update, detect_installed_version, download_and_install, install_from_local_zip,
+    probe_mirrors, MirrorResult, UpdateInfo,
 };
 
 pub struct AppState {
@@ -170,6 +170,41 @@ async fn install_basalt_update(
     }
 
     let new_dir = download_and_install(&app, &old_dir, &download_url, &tag_name, &proxy).await?;
+
+    let updated_settings = {
+        let mut s = state.settings.lock().unwrap();
+        s.engine_dir = new_dir.clone();
+        save_settings(&s)?;
+        s.clone()
+    };
+
+    if auto_restart || was_running {
+        let mut mgr = state.proc_mgr.lock().unwrap();
+        let _ = mgr.start(&app, &updated_settings);
+    }
+
+    Ok(new_dir)
+}
+
+#[tauri::command]
+async fn install_local_basalt_zip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    zip_path: String,
+    auto_restart: bool,
+) -> Result<String, String> {
+    let (old_dir, proxy, was_running) = {
+        let s = state.settings.lock().unwrap();
+        let running = state.proc_mgr.lock().unwrap().is_running();
+        (s.engine_dir.clone(), s.github_proxy.clone(), running)
+    };
+
+    {
+        let mut mgr = state.proc_mgr.lock().unwrap();
+        mgr.stop(Some(&app), true);
+    }
+
+    let new_dir = install_from_local_zip(&app, &old_dir, &zip_path, &proxy).await?;
 
     let updated_settings = {
         let mut s = state.settings.lock().unwrap();
@@ -370,6 +405,7 @@ pub fn run() {
             check_basalt_update,
             probe_github_mirrors,
             install_basalt_update,
+            install_local_basalt_zip,
             sync_dsh_config,
             clear_server_cache,
             ping_model,
