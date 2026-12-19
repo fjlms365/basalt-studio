@@ -180,19 +180,75 @@ fn parse_semver(v: &str) -> (u32, u32, u32) {
     )
 }
 
+async fn check_update_via_web_redirect(
+    current: &str,
+    github_proxy: &str,
+) -> Result<UpdateInfo, String> {
+    let raw_latest = "https://github.com/jesdga95/basalt/releases/latest";
+    let use_mirror = !github_proxy.trim().is_empty();
+    let client = build_http_client(15, !use_mirror)?;
+
+    // Try direct (with system proxy) first, then mirror if configured
+    let mut final_url = String::new();
+    let urls = if use_mirror {
+        vec![apply_proxy(raw_latest, github_proxy), raw_latest.to_string()]
+    } else {
+        vec![raw_latest.to_string()]
+    };
+
+    for u in urls {
+        if let Ok(resp) = client.get(&u).send().await {
+            if resp.status().is_success() {
+                final_url = resp.url().to_string();
+                if final_url.contains("/releases/tag/") {
+                    break;
+                }
+            }
+        }
+    }
+
+    let tag = final_url
+        .split("/releases/tag/")
+        .nth(1)
+        .map(|s| s.split(&['?', '#', '/'][..]).next().unwrap_or("").trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub API 限流 (403) 且无法通过网页重定向获取最新版本号，请稍后重试或切换网络".to_string())?;
+
+    let asset_name = format!("basalt-{}-windows-x64.zip", tag);
+    let download_url = format!(
+        "https://github.com/jesdga95/basalt/releases/download/{}/{}",
+        tag, asset_name
+    );
+    let has_update = parse_semver(&tag) > parse_semver(current);
+
+    Ok(UpdateInfo {
+        current_version: current.to_string(),
+        latest_version: tag,
+        has_update,
+        release_notes: "（GitHub API 匿名限流，已自动通过免限流通道获取最新版本；点击一键更新即可正常下载安装）".to_string(),
+        published_at: String::new(),
+        download_url,
+        asset_name,
+        asset_size_mb: 0.0,
+    })
+}
+
 pub async fn check_update(settings: &LauncherSettings) -> Result<UpdateInfo, String> {
     let current = detect_installed_version(&settings.engine_dir);
     let client = build_http_client(15, true)?;
 
-    let resp = client
+    let api_res = client
         .get("https://api.github.com/repos/jesdga95/basalt/releases/latest")
         .send()
-        .await
-        .map_err(|e| format!("无法连接 GitHub API: {}", e))?;
+        .await;
 
-    if !resp.status().is_success() {
-        return Err(format!("GitHub API 返回状态码: {}", resp.status()));
-    }
+    let resp = match api_res {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            // Fallback seamlessly to rate-limit-free GitHub web redirect on 403/429/network error
+            return check_update_via_web_redirect(&current, &settings.github_proxy).await;
+        }
+    };
 
     let v: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
     let tag = v
