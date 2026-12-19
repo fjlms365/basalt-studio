@@ -305,6 +305,7 @@ pub async fn ensure_python_env_async(
 
     let uv = ensure_uv_available(github_proxy).await?;
     let engine_owned = engine_dir.to_path_buf();
+    let use_cn_pypi = !github_proxy.trim().is_empty();
 
     tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
         let has_pyproject = engine_owned.join("pyproject.toml").is_file();
@@ -314,6 +315,9 @@ pub async fn ensure_python_env_async(
         if has_pyproject {
             let mut cmd = Command::new(&uv);
             cmd.current_dir(&engine_owned);
+            if use_cn_pypi {
+                cmd.env("UV_DEFAULT_INDEX", "https://pypi.tuna.tsinghua.edu.cn/simple");
+            }
             if has_lock {
                 cmd.args(["sync", "--locked"]);
             } else {

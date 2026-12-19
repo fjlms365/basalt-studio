@@ -74,3 +74,9 @@ export interface EnvDiagnostics {
   uvReady: boolean;
   uvPath: string | null;
 }
+
+export interface MirrorResult {
+  label: string;
+  prefix: string;
+  latencyMs: number | null;
+}

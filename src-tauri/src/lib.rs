@@ -16,7 +16,10 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, State, WindowEvent,
 };
-use updater::{check_update, detect_installed_version, download_and_install, UpdateInfo};
+use updater::{
+    check_update, detect_installed_version, download_and_install, probe_mirrors, MirrorResult,
+    UpdateInfo,
+};
 
 pub struct AppState {
     pub settings: Mutex<LauncherSettings>,
@@ -139,6 +142,11 @@ fn clear_logs(state: State<'_, AppState>) {
 async fn check_basalt_update(state: State<'_, AppState>) -> Result<UpdateInfo, String> {
     let settings = state.settings.lock().unwrap().clone();
     check_update(&settings).await
+}
+
+#[tauri::command]
+async fn probe_github_mirrors() -> Vec<MirrorResult> {
+    probe_mirrors().await
 }
 
 #[tauri::command]
@@ -360,6 +368,7 @@ pub fn run() {
             get_logs,
             clear_logs,
             check_basalt_update,
+            probe_github_mirrors,
             install_basalt_update,
             sync_dsh_config,
             clear_server_cache,

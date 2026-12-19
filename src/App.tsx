@@ -28,6 +28,7 @@ import {
 import type {
   EnvDiagnostics,
   LauncherSettings,
+  MirrorResult,
   ModelInfo,
   SystemStatus,
   UpdateInfo,
@@ -80,6 +81,8 @@ export default function App() {
   const [pinging, setPinging] = useState(false);
   const [diag, setDiag] = useState<EnvDiagnostics | null>(null);
   const [repairingEnv, setRepairingEnv] = useState(false);
+  const [mirrors, setMirrors] = useState<MirrorResult[]>([]);
+  const [probingMirrors, setProbingMirrors] = useState(false);
 
   const logEndRef = useRef<HTMLDivElement>(null);
 
@@ -250,6 +253,27 @@ export default function App() {
       notify(String(e), true);
     } finally {
       setRepairingEnv(false);
+    }
+  };
+
+  const handleProbeMirrors = async () => {
+    setProbingMirrors(true);
+    try {
+      const res = await invoke<MirrorResult[]>("probe_github_mirrors");
+      setMirrors(res);
+      const best = res.find((m) => m.latencyMs !== null);
+      if (best && settings) {
+        const next = { ...settings, githubProxy: best.prefix };
+        setSettings(next);
+        await invoke("save_launcher_settings", { settings: next });
+        notify(`已自动选定最快线路：${best.label} (${best.latencyMs}ms)`);
+      } else {
+        notify("测速未找到可用线路，请检查网络或手填加速前缀", true);
+      }
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setProbingMirrors(false);
     }
   };
 
@@ -781,10 +805,46 @@ export default function App() {
               </div>
 
               <div className="field">
-                <label>可选：GitHub 下载加速前缀（国内直连慢时可填）</label>
+                <div className="header-bar" style={{ marginBottom: 4 }}>
+                  <label>下载加速线路（内置 8 线程分片高速下载 + 自动加速 PyPI）</label>
+                  <button
+                    className="btn sm"
+                    disabled={probingMirrors || updating}
+                    onClick={handleProbeMirrors}
+                  >
+                    <Zap size={13} /> {probingMirrors ? "测速中..." : "一键测速选最快线路"}
+                  </button>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+                  {(mirrors.length > 0
+                    ? mirrors
+                    : [
+                        { label: "直连 GitHub", prefix: "", latencyMs: null },
+                        { label: "gh-proxy.com", prefix: "https://gh-proxy.com", latencyMs: null },
+                        { label: "ghfast.top", prefix: "https://ghfast.top", latencyMs: null },
+                        { label: "ghproxy.net", prefix: "https://ghproxy.net", latencyMs: null },
+                      ]
+                  ).map((m) => {
+                    const selected = settings.githubProxy.trim() === m.prefix;
+                    return (
+                      <button
+                        key={m.label}
+                        className={`btn sm ${selected ? "primary" : ""}`}
+                        onClick={async () => {
+                          const next = { ...settings, githubProxy: m.prefix };
+                          setSettings(next);
+                          await invoke("save_launcher_settings", { settings: next });
+                        }}
+                      >
+                        {m.label}
+                        {m.latencyMs !== null ? ` · ${m.latencyMs}ms` : ""}
+                      </button>
+                    );
+                  })}
+                </div>
                 <input
                   type="text"
-                  placeholder="例如 https://gh-proxy.com （留空则直连 GitHub）"
+                  placeholder="也可自定义加速前缀，例如 https://gh-proxy.com（留空则直连 GitHub）"
                   value={settings.githubProxy}
                   onChange={(e) => setSettings({ ...settings, githubProxy: e.target.value })}
                 />
