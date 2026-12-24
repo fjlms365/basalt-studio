@@ -509,7 +509,7 @@ pub fn sync_to_dsh(settings: &LauncherSettings) -> Result<String, String> {
     };
 
     let new_block = format!(
-        "{}\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n      basalt:\n        displayName: Basalt 本地 (Qwen4-35B-A3B)\n        api: openai-completions\n        baseURL: http://127.0.0.1:{}/v1\n        apiKeyEnv: BASALT_API_KEY\n        models:\n          - id: Qwen4-35B-A3B\n            name: Qwen4-35B-A3B · Basalt\n            contextWindow: {}\n            maxTokens: 32768\n            input: {}\n\n{}",
+        "{}\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n      basalt:\n        displayName: Basalt 本地 (Qwen4-35B-A3B)\n        api: openai-completions\n        baseURL: http://127.0.0.1:{}/v1\n        apiKeyEnv: BASALT_API_KEY\n        models:\n          - id: Qwen4-35B-A3B\n            name: Qwen4-35B-A3B · Basalt\n            contextWindow: {}\n            maxTokens: 32768\n            input: {}\n            reasoningEfforts:\n              off: none\n              low: low\n              medium: medium\n              high: high\n              xhigh: xhigh\n              max: max\n\n{}",
         start_marker, settings.port, settings.max_context, input_val, end_marker
     );
 

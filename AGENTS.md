@@ -1,7 +1,7 @@
 # Basalt Studio — AI Agent Handoff & Architecture Guide
 
 > Repository: `https://github.com/fjlms365/basalt-studio`  
-> Current Version: `v0.5.0` (2026-12-24)  
+> Current Version: `v0.5.1` (2026-12-25)  
 > Stack: **Tauri 2 (Rust)** + **React 19 / TypeScript / Vite 6**
 
 ---

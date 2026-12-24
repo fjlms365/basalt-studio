@@ -491,7 +491,7 @@ export default function App() {
           </div>
           <div>
             <div className="brand-title">Basalt Studio</div>
-            <div className="brand-sub">v0.5.0 · 引擎 {installedVer}</div>
+            <div className="brand-sub">v0.5.1 · 引擎 {installedVer}</div>
           </div>
         </div>
 
