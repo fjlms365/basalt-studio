@@ -233,6 +233,73 @@ async fn check_update_via_web_redirect(
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+}
+
+pub async fn check_studio_self_update(github_proxy: &str) -> Result<StudioUpdateInfo, String> {
+    let current = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let client = build_http_client(12, true)?;
+    let mut latest = String::new();
+
+    if let Ok(resp) = client
+        .get("https://api.github.com/repos/fjlms365/basalt-studio/releases/latest")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<serde_json::Value>().await {
+                if let Some(tag) = v.get("tag_name").and_then(|s| s.as_str()) {
+                    latest = tag.to_string();
+                }
+            }
+        }
+    }
+
+    if latest.is_empty() {
+        let raw_latest = "https://github.com/fjlms365/basalt-studio/releases/latest";
+        let use_mirror = !github_proxy.trim().is_empty();
+        let c2 = build_http_client(12, !use_mirror)?;
+        let u = if use_mirror {
+            apply_proxy(raw_latest, github_proxy)
+        } else {
+            raw_latest.to_string()
+        };
+        if let Ok(r) = c2.get(&u).send().await {
+            if let Some(tag) = r
+                .url()
+                .as_str()
+                .split("/releases/tag/")
+                .nth(1)
+                .map(|s| s.split(&['?', '#', '/'][..]).next().unwrap_or("").trim())
+            {
+                if !tag.is_empty() {
+                    latest = tag.to_string();
+                }
+            }
+        }
+    }
+
+    if latest.is_empty() {
+        return Err("暂时无法获取 Basalt Studio 最新版本".into());
+    }
+
+    let has_update = parse_semver(&latest) > parse_semver(&current);
+    let release_url = format!("https://github.com/fjlms365/basalt-studio/releases/tag/{}", latest);
+
+    Ok(StudioUpdateInfo {
+        current_version: current,
+        latest_version: latest,
+        has_update,
+        release_url,
+    })
+}
+
 pub async fn check_update(settings: &LauncherSettings) -> Result<UpdateInfo, String> {
     let current = detect_installed_version(&settings.engine_dir);
     let client = build_http_client(15, true)?;

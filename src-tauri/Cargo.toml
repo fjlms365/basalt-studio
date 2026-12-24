@@ -1,6 +1,6 @@
 [package]
 name = "basalt-studio"
-version = "0.4.3"
+version = "0.5.0"
 description = "Modern Tauri 2 launcher & manager for Basalt local LLM inference engine"
 edition = "2021"
 

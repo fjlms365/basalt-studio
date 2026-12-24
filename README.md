@@ -8,6 +8,9 @@ A lightweight, modern desktop launcher and manager for [Basalt](https://github.c
 
 ## Features / 核心功能
 
+- **内置模型中心（断点续传 + 国内镜像）**：内置精选 `.basalt` 模型（官方 NVFP4、无审核版、16GB STQ 省显存版、Gemma 4）并支持粘贴任意 Hugging Face 仓库下载，支持 `hf-mirror.com` 镜像与大文件断点续传/暂停。
+- **多模型快捷切换 & 通用客户端接入**：总览页直接下拉切换本地模型，实时展示生成速度（`tok/s`）与专家显存命中率；支持一键同步 DeepSeek Harness，并一键复制 Claude Code (Anthropic) / Cursor / OpenCode / Cherry Studio (OpenAI) 接入配置。
+- **历史引擎管理 & Studio 自身更新**：支持查看/回退/清理旧版本 Basalt 引擎释放硬盘空间，并自动检测 Basalt Studio 自身新版本。
 - **零配置独立 Python 环境（开箱即用）**：无需用户本机预装特定版本 Python 或 `uv`。更新或首次启动新版 Basalt（v0.8.0+）时，若本机没有 `uv` 会自动下载独立版 `uv.exe`，并在引擎目录内通过 `uv sync` 自动创建完全隔离的 `.venv`（不污染系统环境变量）；内置环境体检与一键修复按钮。
 - **一键启停与重启模型（Win32 Job Object 托管）**：停止或退出时干净清理 `basalt.exe` 及后台 Python 子进程，彻底释放显存，不留僵尸进程。
 - **Basalt 引擎自动更新**：对接 GitHub Releases（`jesdga95/basalt`），支持可选下载加速代理前缀，带实时下载进度条、自动停服解压与配置迁移。

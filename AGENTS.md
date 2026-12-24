@@ -1,7 +1,7 @@
 # Basalt Studio — AI Agent Handoff & Architecture Guide
 
 > Repository: `https://github.com/fjlms365/basalt-studio`  
-> Current Version: `v0.4.3` (2026-12-20)  
+> Current Version: `v0.5.0` (2026-12-24)  
 > Stack: **Tauri 2 (Rust)** + **React 19 / TypeScript / Vite 6**
 
 ---
@@ -28,10 +28,11 @@ basalt-studio/
 │   └── src/
 │       ├── main.rs             # Windows GUI subsystem entrypoint
 │       ├── lib.rs              # Tauri commands, system tray, window close-to-tray behavior
-│       ├── config.rs           # Settings persistence, basalt_config.json writer, uv/venv auto-bootstrap, DSH sync
+│       ├── config.rs           # Settings persistence, basalt_config.json writer, uv/venv auto-bootstrap, engine manager, DSH sync
+│       ├── models.rs           # Built-in Model Hub catalog, HF/hf-mirror repo parser, resumable .basalt downloader
 │       ├── process.rs          # Win32 Job Object process manager + live stdout/stderr log streamer
-│       ├── updater.rs          # GitHub Releases updater (4-thread strict 206 Range, web-redirect 403 fallback, local zip import)
-│       └── metrics.rs          # Basalt /health + nvidia-smi + sysinfo RAM telemetry
+│       ├── updater.rs          # GitHub Releases updater (4-thread strict 206 Range, web-redirect 403 fallback, Studio self-update, local zip import)
+│       └── metrics.rs          # Basalt /health + /metrics live tok/s & hit% + nvidia-smi + sysinfo RAM telemetry
 ├── README.md
 ├── LICENSE                     # MIT
 └── AGENTS.md                   # This file

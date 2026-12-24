@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Activity,
+  Box,
   CheckCircle2,
   Copy,
   Cpu,
@@ -15,27 +16,35 @@ import {
   HardDrive,
   Hexagon,
   Play,
+  Plug,
   RefreshCw,
   RotateCw,
+  Search,
   Settings,
   ShieldCheck,
   Square,
   Terminal,
   Trash2,
   Wand2,
+  XCircle,
   Zap,
 } from "lucide-react";
 import type {
+  CatalogModel,
   EnvDiagnostics,
+  HfBasaltFile,
+  InstalledEngine,
   LauncherSettings,
   MirrorResult,
+  ModelDownloadProgress,
   ModelInfo,
+  StudioUpdateInfo,
   SystemStatus,
   UpdateInfo,
   UpdateProgress,
 } from "./types";
 
-type Tab = "dashboard" | "config" | "updater" | "logs";
+type Tab = "dashboard" | "models" | "config" | "updater" | "logs";
 
 const PRESETS = [
   {
@@ -68,6 +77,8 @@ export default function App() {
   const [tab, setTab] = useState<Tab>("dashboard");
   const [settings, setSettings] = useState<LauncherSettings | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [engines, setEngines] = useState<InstalledEngine[]>([]);
+  const [catalog, setCatalog] = useState<CatalogModel[]>([]);
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [installedVer, setInstalledVer] = useState<string>("...");
   const [logs, setLogs] = useState<string[]>([]);
@@ -75,6 +86,7 @@ export default function App() {
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
 
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [studioUpdate, setStudioUpdate] = useState<StudioUpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [updateProg, setUpdateProg] = useState<UpdateProgress | null>(null);
@@ -84,27 +96,39 @@ export default function App() {
   const [mirrors, setMirrors] = useState<MirrorResult[]>([]);
   const [probingMirrors, setProbingMirrors] = useState(false);
 
+  // Model Hub state
+  const [useHfMirror, setUseHfMirror] = useState(true);
+  const [customRepo, setCustomRepo] = useState("");
+  const [hfFiles, setHfFiles] = useState<HfBasaltFile[]>([]);
+  const [searchingHf, setSearchingHf] = useState(false);
+  const [dlProg, setDlProg] = useState<ModelDownloadProgress | null>(null);
+  const [downloadingModel, setDownloadingModel] = useState(false);
+
   const logEndRef = useRef<HTMLDivElement>(null);
 
   const notify = (msg: string, error = false) => {
     setToast({ msg, error });
-    setTimeout(() => setToast((t) => (t?.msg === msg ? null : t)), 3600);
+    setTimeout(() => setToast((t) => (t?.msg === msg ? null : t)), 3800);
   };
 
   const refreshAll = async () => {
     try {
-      const [s, m, v, l, d] = await Promise.all([
+      const [s, m, v, l, d, eng, cat] = await Promise.all([
         invoke<LauncherSettings>("get_settings"),
         invoke<ModelInfo[]>("scan_local_models"),
         invoke<string>("get_installed_version"),
         invoke<string[]>("get_logs"),
         invoke<EnvDiagnostics>("get_env_diagnostics"),
+        invoke<InstalledEngine[]>("get_installed_engines"),
+        invoke<CatalogModel[]>("get_curated_models"),
       ]);
       setSettings(s);
       setModels(m);
       setInstalledVer(v);
       setLogs(l);
       setDiag(d);
+      setEngines(eng);
+      setCatalog(cat);
     } catch (e) {
       notify(String(e), true);
     }
@@ -112,6 +136,9 @@ export default function App() {
 
   useEffect(() => {
     refreshAll();
+    invoke<StudioUpdateInfo>("check_studio_update")
+      .then((info) => setStudioUpdate(info))
+      .catch(() => {});
 
     const poll = setInterval(async () => {
       try {
@@ -124,6 +151,7 @@ export default function App() {
 
     let unlistenLog: (() => void) | undefined;
     let unlistenUpd: (() => void) | undefined;
+    let unlistenModelDl: (() => void) | undefined;
 
     listen<string>("basalt-log", (ev) => {
       setLogs((prev) => {
@@ -140,10 +168,17 @@ export default function App() {
       unlistenUpd = fn;
     });
 
+    listen<ModelDownloadProgress>("model-download-progress", (ev) => {
+      setDlProg(ev.payload);
+    }).then((fn) => {
+      unlistenModelDl = fn;
+    });
+
     return () => {
       clearInterval(poll);
       unlistenLog?.();
       unlistenUpd?.();
+      unlistenModelDl?.();
     };
   }, []);
 
@@ -183,11 +218,12 @@ export default function App() {
     }
   };
 
-  const handleRestart = async () => {
+  const handleRestart = async (overrideSettings?: LauncherSettings) => {
     setBusy(true);
     try {
-      if (settings) {
-        await invoke("save_launcher_settings", { settings });
+      const toSave = overrideSettings ?? settings;
+      if (toSave) {
+        await invoke("save_launcher_settings", { settings: toSave });
       }
       await invoke("restart_basalt");
       notify("正在保存配置并重启 Basalt...");
@@ -198,11 +234,24 @@ export default function App() {
     }
   };
 
+  const handleQuickSwitchModel = async (newPath: string) => {
+    if (!settings || newPath === settings.modelPath) return;
+    const next = { ...settings, modelPath: newPath };
+    setSettings(next);
+    await invoke("save_launcher_settings", { settings: next });
+    if (isRunning) {
+      await handleRestart(next);
+    } else {
+      notify("已切换模型（点击启动模型即可运行）");
+    }
+  };
+
   const handleSave = async () => {
     if (!settings) return;
     try {
       await invoke("save_launcher_settings", { settings });
       notify("配置已保存（重启模型后生效）");
+      await refreshAll();
     } catch (e) {
       notify(String(e), true);
     }
@@ -283,13 +332,17 @@ export default function App() {
       if (settings) {
         await invoke("save_launcher_settings", { settings });
       }
-      const info = await invoke<UpdateInfo>("check_basalt_update");
+      const [info, stu] = await Promise.all([
+        invoke<UpdateInfo>("check_basalt_update"),
+        invoke<StudioUpdateInfo>("check_studio_update").catch(() => null),
+      ]);
       setUpdateInfo(info);
       setInstalledVer(info.currentVersion);
+      if (stu) setStudioUpdate(stu);
       if (info.hasUpdate) {
-        notify(`发现新版本 ${info.latestVersion}！`);
+        notify(`发现 Basalt 新版本 ${info.latestVersion}！`);
       } else {
-        notify(`当前已是最新版 (${info.currentVersion})`);
+        notify(`当前 Basalt 已是最新版 (${info.currentVersion})`);
       }
     } catch (e) {
       notify(String(e), true);
@@ -342,6 +395,60 @@ export default function App() {
     }
   };
 
+  const handleQueryHf = async (repoInput?: string) => {
+    const repo = (repoInput ?? customRepo).trim();
+    if (!repo) return;
+    setSearchingHf(true);
+    try {
+      const files = await invoke<HfBasaltFile[]>("query_hf_models", {
+        repo,
+        useHfMirror,
+      });
+      setHfFiles(files);
+      notify(`在 ${repo} 找到 ${files.length} 个 .basalt 模型文件`);
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setSearchingHf(false);
+    }
+  };
+
+  const handleDownloadModel = async (repo: string, filename: string) => {
+    if (downloadingModel) return;
+    setDownloadingModel(true);
+    setDlProg({
+      filename,
+      percent: 0,
+      downloadedGb: 0,
+      totalGb: 0,
+      speedMbps: 0,
+      message: "正在连接下载源（支持断点续传）...",
+      active: true,
+    });
+    try {
+      const savedPath = await invoke<string>("start_model_download", {
+        repo,
+        filename,
+        useHfMirror,
+      });
+      notify(`模型下载完成：${filename}`);
+      await refreshAll();
+      if (settings) {
+        const next = { ...settings, modelPath: savedPath };
+        setSettings(next);
+        await invoke("save_launcher_settings", { settings: next });
+      }
+    } catch (e) {
+      notify(String(e), true);
+    } finally {
+      setDownloadingModel(false);
+    }
+  };
+
+  const handleCancelModelDl = async () => {
+    await invoke("cancel_model_download");
+  };
+
   const pickModelFile = async () => {
     const selected = await open({
       multiple: false,
@@ -359,8 +466,13 @@ export default function App() {
     }
   };
 
-  const apiUrl = `http://127.0.0.1:${settings?.port ?? 8080}/v1`;
-  const consoleUrl = `http://127.0.0.1:${settings?.port ?? 8080}/`;
+  const apiBase = `http://127.0.0.1:${settings?.port ?? 8080}`;
+  const apiUrl = `${apiBase}/v1`;
+  const consoleUrl = `${apiBase}/`;
+  const activeModelName =
+    status?.health.model ||
+    settings?.modelPath.split(/[\\/]/).pop()?.replace(".basalt", "") ||
+    "Qwen4-35B-A3B";
 
   const gpuPct = status?.gpu
     ? Math.min(100, Math.round((status.gpu.vramUsedMib / Math.max(1, status.gpu.vramTotalMib)) * 100))
@@ -379,7 +491,7 @@ export default function App() {
           </div>
           <div>
             <div className="brand-title">Basalt Studio</div>
-            <div className="brand-sub">引擎 {installedVer}</div>
+            <div className="brand-sub">v0.5.0 · 引擎 {installedVer}</div>
           </div>
         </div>
 
@@ -391,17 +503,26 @@ export default function App() {
             <Activity size={16} /> 总览控制
           </button>
           <button
+            className={`nav-btn ${tab === "models" ? "active" : ""}`}
+            onClick={() => setTab("models")}
+          >
+            <Box size={16} /> 模型中心
+            {downloadingModel && <span className="nav-badge">{dlProg?.percent ?? 0}%</span>}
+          </button>
+          <button
             className={`nav-btn ${tab === "config" ? "active" : ""}`}
             onClick={() => setTab("config")}
           >
-            <Settings size={16} /> 模型与参数
+            <Settings size={16} /> 引擎参数
           </button>
           <button
             className={`nav-btn ${tab === "updater" ? "active" : ""}`}
             onClick={() => setTab("updater")}
           >
-            <Download size={16} /> 自动更新
-            {updateInfo?.hasUpdate && <span className="nav-badge">NEW</span>}
+            <Download size={16} /> 版本与更新
+            {(updateInfo?.hasUpdate || studioUpdate?.hasUpdate) && (
+              <span className="nav-badge">NEW</span>
+            )}
           </button>
           <button
             className={`nav-btn ${tab === "logs" ? "active" : ""}`}
@@ -422,9 +543,7 @@ export default function App() {
                 : "服务已停止"}
             </span>
           </div>
-          <div className="sidebar-meta">
-            端口 {settings?.port ?? 8080} · 手动启停（开机不自启）
-          </div>
+          <div className="sidebar-meta">端口 {settings?.port ?? 8080} · 手动启停（开机不自启）</div>
         </div>
       </aside>
 
@@ -435,14 +554,10 @@ export default function App() {
             <div className="header-bar">
               <div>
                 <div className="page-title">控制台</div>
-                <div className="page-desc">一键启停本地大模型，实时监控显卡与内存状态</div>
+                <div className="page-desc">一键切换模型、启停推理服务与实时监控显卡/速度</div>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
-                <button
-                  className="btn sm"
-                  disabled={!isReady || pinging}
-                  onClick={handlePing}
-                >
+                <button className="btn sm" disabled={!isReady || pinging} onClick={handlePing}>
                   <Zap size={14} /> {pinging ? "测试中..." : "一键测试"}
                 </button>
                 <button
@@ -462,11 +577,7 @@ export default function App() {
                 >
                   <Copy size={14} /> 复制 API
                 </button>
-                <button
-                  className="btn sm"
-                  disabled={!isReady}
-                  onClick={() => openUrl(consoleUrl)}
-                >
+                <button className="btn sm" disabled={!isReady} onClick={() => openUrl(consoleUrl)}>
                   <ExternalLink size={14} /> 中文控制台
                 </button>
               </div>
@@ -487,7 +598,7 @@ export default function App() {
                 <div>
                   <div style={{ fontSize: 14.5, fontWeight: 650 }}>欢迎使用 Basalt Studio！</div>
                   <div className="page-desc" style={{ marginTop: 4 }}>
-                    当前目录未检测到 Basalt 引擎。点击右侧按钮即可一键下载最新版引擎，并自动创建独立 Python 依赖环境（无需本机手动装 Python）。
+                    当前目录未检测到 Basalt 引擎。点击右侧按钮即可一键下载最新版引擎并自动配置独立 Python 环境。
                   </div>
                 </div>
                 <button
@@ -502,14 +613,28 @@ export default function App() {
               </div>
             )}
 
-            {/* Hero Control */}
+            {/* Hero Control + Quick Model Switcher */}
             <div className="hero-card">
-              <div className="hero-left">
-                <div className="hero-model">
-                  {status?.health.model ||
-                    settings.modelPath.split(/[\\/]/).pop()?.replace(".basalt", "") ||
-                    "未选择模型"}
+              <div className="hero-left" style={{ flex: 1 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <div className="hero-model">{activeModelName}</div>
+                  {models.length > 1 && (
+                    <select
+                      value={settings.modelPath}
+                      disabled={busy}
+                      onChange={(e) => handleQuickSwitchModel(e.target.value)}
+                      style={{ width: "auto", maxWidth: 320, padding: "5px 10px", fontSize: 12.5 }}
+                      title="快捷切换本地模型"
+                    >
+                      {models.map((m) => (
+                        <option key={m.path} value={m.path}>
+                          切换：{m.name} ({m.sizeGb} GB)
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
+
                 <div className="hero-tags">
                   <span className={`pill ${isReady ? "green" : isLoading ? "amber" : ""}`}>
                     {isReady
@@ -524,6 +649,15 @@ export default function App() {
                   <span className="pill">KV: {settings.kv.toUpperCase()}</span>
                   <span className="pill">并发: {settings.maxRunning}</span>
                   {settings.vision && <span className="pill cyan">支持看图</span>}
+                  {status?.live?.decodeTps != null && status.live.decodeTps > 0 && (
+                    <span className="pill green">生成 {status.live.decodeTps} tok/s</span>
+                  )}
+                  {status?.live?.expertHitPct != null && (
+                    <span className="pill cyan">专家命中 {status.live.expertHitPct}%</span>
+                  )}
+                  {status?.live && status.live.activeSlots > 0 && (
+                    <span className="pill amber">活跃请求 {status.live.activeSlots}</span>
+                  )}
                 </div>
               </div>
 
@@ -534,7 +668,7 @@ export default function App() {
                   </button>
                 ) : (
                   <>
-                    <button className="btn" disabled={busy} onClick={handleRestart}>
+                    <button className="btn" disabled={busy} onClick={() => handleRestart()}>
                       <RotateCw size={15} /> 重启
                     </button>
                     <button className="btn danger" disabled={busy} onClick={handleStop}>
@@ -552,7 +686,9 @@ export default function App() {
                   <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <Cpu size={15} /> {status?.gpu?.name ?? "NVIDIA GPU"}
                   </span>
-                  <span>{status?.gpu ? `${status.gpu.tempC}°C · 利用率 ${status.gpu.utilPercent}%` : "--"}</span>
+                  <span>
+                    {status?.gpu ? `${status.gpu.tempC}°C · 利用率 ${status.gpu.utilPercent}%` : "--"}
+                  </span>
                 </div>
                 <div className="metric-val">
                   {status?.gpu
@@ -599,15 +735,12 @@ export default function App() {
               </div>
             </div>
 
-            {/* Quick Presets + DSH Sync */}
+            {/* Quick Presets */}
             <div className="card">
               <div className="header-bar" style={{ marginBottom: 14 }}>
                 <div style={{ fontSize: 15, fontWeight: 650, display: "flex", alignItems: "center", gap: 8 }}>
                   <Wand2 size={16} color="#38bdf8" /> 一键场景预设（不懂参数直接点这里）
                 </div>
-                <button className="btn sm" onClick={handleSyncDsh}>
-                  <CheckCircle2 size={14} /> 同步配置到 DeepSeek Harness
-                </button>
               </div>
               <div className="grid-3">
                 {PRESETS.map((p) => {
@@ -631,6 +764,235 @@ export default function App() {
                 })}
               </div>
             </div>
+
+            {/* Universal Client Connect */}
+            <div className="card">
+              <div className="header-bar" style={{ marginBottom: 12 }}>
+                <div style={{ fontSize: 15, fontWeight: 650, display: "flex", alignItems: "center", gap: 8 }}>
+                  <Plug size={16} color="#38bdf8" /> 一键接入主流 AI 客户端（OpenAI & Anthropic 双协议）
+                </div>
+              </div>
+              <div className="grid-3">
+                <div className="preset-card" style={{ cursor: "default" }}>
+                  <div className="preset-title">DeepSeek Harness</div>
+                  <div className="preset-desc">自动写入 512K 上下文、端口与看图开关到 DSH 配置。</div>
+                  <button className="btn sm primary" style={{ marginTop: 6 }} onClick={handleSyncDsh}>
+                    <CheckCircle2 size={14} /> 一键同步到 DSH
+                  </button>
+                </div>
+
+                <div className="preset-card" style={{ cursor: "default" }}>
+                  <div className="preset-title">Claude Code (Anthropic)</div>
+                  <div className="preset-desc">复制环境变量命令，直接把 Claude Code 指向本地 Basalt。</div>
+                  <button
+                    className="btn sm"
+                    style={{ marginTop: 6 }}
+                    onClick={() => {
+                      const cmd = `set ANTHROPIC_BASE_URL=${apiBase}\nset ANTHROPIC_API_KEY=basalt\nclaude --model ${activeModelName}`;
+                      navigator.clipboard.writeText(cmd);
+                      notify("已复制 Claude Code 接入命令");
+                    }}
+                  >
+                    <Copy size={14} /> 复制接入命令
+                  </button>
+                </div>
+
+                <div className="preset-card" style={{ cursor: "default" }}>
+                  <div className="preset-title">Cursor / OpenCode / Cherry</div>
+                  <div className="preset-desc">OpenAI 兼容接口，API Key 任填（如 basalt）。</div>
+                  <button
+                    className="btn sm"
+                    style={{ marginTop: 6 }}
+                    onClick={() => {
+                      const txt = `Base URL: ${apiUrl}\nAPI Key: basalt\nModel: ${activeModelName}`;
+                      navigator.clipboard.writeText(txt);
+                      notify("已复制 OpenAI 通用接入信息");
+                    }}
+                  >
+                    <Copy size={14} /> 复制通用配置
+                  </button>
+                </div>
+              </div>
+            </div>
+          </>
+        )}
+
+        {tab === "models" && settings && (
+          <>
+            <div className="header-bar">
+              <div>
+                <div className="page-title">模型中心（断点续传下载 & 快捷切换）</div>
+                <div className="page-desc">内置精选 .basalt 模型，也支持粘贴任意 Hugging Face 仓库下载</div>
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={useHfMirror}
+                  onChange={(e) => setUseHfMirror(e.target.checked)}
+                  style={{ width: 16, height: 16, accentColor: "#38bdf8" }}
+                />
+                使用国内镜像 (hf-mirror.com)
+              </label>
+            </div>
+
+            {dlProg && (
+              <div className="card" style={{ borderColor: "rgba(56, 189, 248, 0.4)" }}>
+                <div className="header-bar" style={{ marginBottom: 8 }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 650 }}>
+                    正在下载：{dlProg.filename}（{dlProg.percent}%）
+                  </div>
+                  {downloadingModel && (
+                    <button className="btn sm danger" onClick={handleCancelModelDl}>
+                      <XCircle size={14} /> 暂停并保留进度
+                    </button>
+                  )}
+                </div>
+                <div className="bar-track">
+                  <div className="bar-fill" style={{ width: `${dlProg.percent}%` }} />
+                </div>
+                <div className="bar-sub">
+                  <span>{dlProg.message}</span>
+                  <span>{useHfMirror ? "镜像源 hf-mirror.com" : "官方源 huggingface.co"}</span>
+                </div>
+              </div>
+            )}
+
+            {/* Local Models */}
+            <div className="card">
+              <div className="header-bar" style={{ marginBottom: 12 }}>
+                <div style={{ fontSize: 15, fontWeight: 650 }}>本地已下载模型 ({models.length})</div>
+                <button className="btn sm" onClick={refreshAll}>
+                  <RefreshCw size={13} /> 刷新列表
+                </button>
+              </div>
+              {models.length === 0 ? (
+                <div className="field-hint">暂未扫描到 .basalt 模型，可从下方精选列表直接下载。</div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {models.map((m) => {
+                    const active = m.path.toLowerCase() === settings.modelPath.toLowerCase();
+                    return (
+                      <div key={m.path} className="toggle-row">
+                        <div>
+                          <div style={{ fontSize: 13.5, fontWeight: 650 }}>
+                            {m.name}{" "}
+                            <span className="pill" style={{ marginLeft: 6 }}>
+                              {m.sizeGb} GB
+                            </span>
+                            {active && (
+                              <span className="pill green" style={{ marginLeft: 6 }}>
+                                当前使用中
+                              </span>
+                            )}
+                          </div>
+                          <div className="field-hint" style={{ marginTop: 2 }}>
+                            {m.path}
+                          </div>
+                        </div>
+                        <button
+                          className={`btn sm ${active ? "" : "primary"}`}
+                          disabled={active || busy}
+                          onClick={() => handleQuickSwitchModel(m.path)}
+                        >
+                          {active ? "已选中" : "切换使用"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Curated Catalog */}
+            <div className="card">
+              <div style={{ fontSize: 15, fontWeight: 650, marginBottom: 12 }}>
+                精选 .basalt 模型（支持断点续传）
+              </div>
+              <div className="grid-2">
+                {catalog.map((c) => {
+                  const alreadyHave =
+                    c.filename !== "" &&
+                    models.some((m) => m.name.toLowerCase() === c.filename.toLowerCase());
+                  return (
+                    <div key={c.id} className="preset-card" style={{ cursor: "default" }}>
+                      <div className="header-bar">
+                        <div className="preset-title">{c.title}</div>
+                        <span className="pill cyan">{c.tag}</span>
+                      </div>
+                      <div className="preset-desc">{c.desc}</div>
+                      <div className="bar-sub" style={{ marginTop: 6, alignItems: "center" }}>
+                        <span>
+                          {c.repo} · {c.sizeLabel}
+                        </span>
+                        {c.filename ? (
+                          <button
+                            className={`btn sm ${alreadyHave ? "" : "primary"}`}
+                            disabled={downloadingModel || alreadyHave}
+                            onClick={() => handleDownloadModel(c.repo, c.filename)}
+                          >
+                            <Download size={13} /> {alreadyHave ? "已下载" : "下载 / 续传"}
+                          </button>
+                        ) : (
+                          <button
+                            className="btn sm"
+                            disabled={searchingHf}
+                            onClick={() => {
+                              setCustomRepo(c.repo);
+                              handleQueryHf(c.repo);
+                            }}
+                          >
+                            <Search size={13} /> 查看文件
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Custom Hugging Face Repo */}
+            <div className="card">
+              <div style={{ fontSize: 15, fontWeight: 650, marginBottom: 10 }}>
+                自定义 Hugging Face 仓库下载
+              </div>
+              <div className="input-row">
+                <input
+                  type="text"
+                  placeholder="粘贴仓库名，例如 Shockem/Qwen4-35B-A3B-Abliterated-NVFP4-Basalt"
+                  value={customRepo}
+                  onChange={(e) => setCustomRepo(e.target.value)}
+                />
+                <button
+                  className="btn primary"
+                  disabled={searchingHf || !customRepo.trim()}
+                  onClick={() => handleQueryHf()}
+                >
+                  <Search size={15} /> {searchingHf ? "解析中..." : "解析文件"}
+                </button>
+              </div>
+              {hfFiles.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 12 }}>
+                  {hfFiles.map((f) => (
+                    <div key={`${f.repo}/${f.filename}`} className="toggle-row">
+                      <div>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>{f.filename}</div>
+                        <div className="field-hint">
+                          {f.repo} {f.sizeGb != null ? `· ${f.sizeGb} GB` : ""}
+                        </div>
+                      </div>
+                      <button
+                        className="btn sm primary"
+                        disabled={downloadingModel}
+                        onClick={() => handleDownloadModel(f.repo, f.filename)}
+                      >
+                        <Download size={13} /> 下载 / 续传
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </>
         )}
 
@@ -638,12 +1000,14 @@ export default function App() {
           <>
             <div className="header-bar">
               <div>
-                <div className="page-title">模型与参数</div>
+                <div className="page-title">引擎参数</div>
                 <div className="page-desc">已内置防呆校验，保存并重启即可应用到 Basalt</div>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
-                <button className="btn" onClick={handleSave}>仅保存</button>
-                <button className="btn primary" disabled={busy} onClick={handleRestart}>
+                <button className="btn" onClick={handleSave}>
+                  仅保存
+                </button>
+                <button className="btn primary" disabled={busy} onClick={() => handleRestart()}>
                   <RotateCw size={15} /> 保存并重启模型
                 </button>
               </div>
@@ -663,19 +1027,6 @@ export default function App() {
                       <FolderOpen size={15} /> 选择
                     </button>
                   </div>
-                  {models.length > 0 && (
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 4 }}>
-                      {models.map((m) => (
-                        <button
-                          key={m.path}
-                          className="btn sm"
-                          onClick={() => setSettings({ ...settings, modelPath: m.path })}
-                        >
-                          {m.name} ({m.sizeGb} GB)
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
 
                 <div className="field full">
@@ -763,7 +1114,9 @@ export default function App() {
                     min={1}
                     max={64}
                     value={settings.residentBudgetGib}
-                    onChange={(e) => setSettings({ ...settings, residentBudgetGib: Number(e.target.value) })}
+                    onChange={(e) =>
+                      setSettings({ ...settings, residentBudgetGib: Number(e.target.value) })
+                    }
                   />
                 </div>
 
@@ -805,28 +1158,62 @@ export default function App() {
           <>
             <div className="header-bar">
               <div>
-                <div className="page-title">Basalt 自动更新</div>
-                <div className="page-desc">从 GitHub (jesdga95/basalt) 检测并一键更新 Windows x64 引擎，自动保留配置</div>
+                <div className="page-title">版本与更新</div>
+                <div className="page-desc">更新 Basalt 引擎、管理历史版本、检测 Studio 自身更新与环境体检</div>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
                 <button className="btn" disabled={updating} onClick={handleInstallLocalZip}>
                   <FolderOpen size={15} /> 导入本地 .zip
                 </button>
-                <button className="btn primary" disabled={checkingUpdate || updating} onClick={handleCheckUpdate}>
+                <button
+                  className="btn primary"
+                  disabled={checkingUpdate || updating}
+                  onClick={handleCheckUpdate}
+                >
                   <RefreshCw size={15} /> {checkingUpdate ? "检测中..." : "检查更新"}
                 </button>
               </div>
             </div>
 
+            {studioUpdate?.hasUpdate && (
+              <div
+                className="card"
+                style={{
+                  borderColor: "rgba(245, 158, 11, 0.45)",
+                  background: "rgba(245, 158, 11, 0.08)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 650 }}>
+                    Basalt Studio 发现新版本 {studioUpdate.latestVersion}（当前 {studioUpdate.currentVersion}）
+                  </div>
+                  <div className="field-hint">前往 GitHub Releases 下载最新绿色包覆盖即可</div>
+                </div>
+                <button className="btn sm primary" onClick={() => openUrl(studioUpdate.releaseUrl)}>
+                  <ExternalLink size={14} /> 前往下载
+                </button>
+              </div>
+            )}
+
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div className="grid-2">
                 <div>
-                  <div className="field-hint">当前已安装版本</div>
+                  <div className="field-hint">当前已安装 Basalt 引擎</div>
                   <div style={{ fontSize: 22, fontWeight: 700, marginTop: 4 }}>{installedVer}</div>
                 </div>
                 <div>
                   <div className="field-hint">GitHub 最新版本</div>
-                  <div style={{ fontSize: 22, fontWeight: 700, marginTop: 4, color: updateInfo?.hasUpdate ? "#fbbf24" : "#4ade80" }}>
+                  <div
+                    style={{
+                      fontSize: 22,
+                      fontWeight: 700,
+                      marginTop: 4,
+                      color: updateInfo?.hasUpdate ? "#fbbf24" : "#4ade80",
+                    }}
+                  >
                     {updateInfo ? updateInfo.latestVersion : "点击右上角检查"}
                   </div>
                 </div>
@@ -893,7 +1280,8 @@ export default function App() {
                 <>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <span className="pill">
-                      安装包：{updateInfo.assetName || "未找到 windows-x64.zip"} ({updateInfo.assetSizeMb} MB)
+                      安装包：{updateInfo.assetName || "未找到 windows-x64.zip"}
+                      {updateInfo.assetSizeMb > 0 ? ` (${updateInfo.assetSizeMb} MB)` : ""}
                     </span>
                     <button
                       className="btn primary"
@@ -914,6 +1302,65 @@ export default function App() {
                 </>
               )}
             </div>
+
+            {/* Installed Engines Manager */}
+            {engines.length > 0 && (
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ fontSize: 15, fontWeight: 650 }}>
+                  已安装的 Basalt 引擎版本（可一键回退或清理旧版省空间）
+                </div>
+                {engines.map((eng) => (
+                  <div key={eng.path} className="toggle-row">
+                    <div>
+                      <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                        {eng.version} · {eng.name}{" "}
+                        <span className="pill" style={{ marginLeft: 6 }}>
+                          {eng.sizeMb} MB
+                        </span>
+                        {eng.isActive && (
+                          <span className="pill green" style={{ marginLeft: 6 }}>
+                            当前使用
+                          </span>
+                        )}
+                      </div>
+                      <div className="field-hint">{eng.path}</div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      {!eng.isActive && (
+                        <>
+                          <button
+                            className="btn sm"
+                            onClick={async () => {
+                              const next = { ...settings, engineDir: eng.path };
+                              setSettings(next);
+                              await invoke("save_launcher_settings", { settings: next });
+                              await refreshAll();
+                              notify(`已切换到 ${eng.version}（重启生效）`);
+                            }}
+                          >
+                            切换使用
+                          </button>
+                          <button
+                            className="btn sm danger"
+                            onClick={async () => {
+                              try {
+                                await invoke("remove_installed_engine", { path: eng.path });
+                                notify(`已删除旧版本 ${eng.name}，释放约 ${eng.sizeMb} MB`);
+                                await refreshAll();
+                              } catch (e) {
+                                notify(String(e), true);
+                              }
+                            }}
+                          >
+                            <Trash2 size={13} /> 删除
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {diag && (
               <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -942,9 +1389,6 @@ export default function App() {
                   <span className={`pill ${diag.uvReady ? "green" : "cyan"}`}>
                     uv 管理器：{diag.uvReady ? "已就绪" : "未安装（需要时自动下载独立版）"}
                   </span>
-                </div>
-                <div className="field-hint">
-                  Basalt Studio 会为每个引擎目录自动维护独立的 .venv（若本机未装 uv 或 Python，会自动下载轻量独立版 uv 并隔离拉取 Python ≥3.12），完全不污染系统环境变量。
                 </div>
               </div>
             )}

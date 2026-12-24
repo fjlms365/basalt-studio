@@ -39,10 +39,18 @@ export interface BasaltHealth {
   images: boolean;
 }
 
+export interface BasaltLiveMetrics {
+  decodeTps: number | null;
+  prefillTps: number | null;
+  activeSlots: number;
+  expertHitPct: number | null;
+}
+
 export interface SystemStatus {
   managedRunning: boolean;
   externalRunning: boolean;
   health: BasaltHealth;
+  live: BasaltLiveMetrics | null;
   gpu: GpuMetrics | null;
   ramUsedGb: number;
   ramTotalGb: number;
@@ -79,4 +87,45 @@ export interface MirrorResult {
   label: string;
   prefix: string;
   latencyMs: number | null;
+}
+
+export interface InstalledEngine {
+  name: string;
+  path: string;
+  version: string;
+  sizeMb: number;
+  isActive: boolean;
+}
+
+export interface CatalogModel {
+  id: string;
+  title: string;
+  repo: string;
+  filename: string;
+  sizeLabel: string;
+  tag: string;
+  desc: string;
+}
+
+export interface HfBasaltFile {
+  repo: string;
+  filename: string;
+  sizeGb: number | null;
+}
+
+export interface ModelDownloadProgress {
+  filename: string;
+  percent: number;
+  downloadedGb: number;
+  totalGb: number;
+  speedMbps: number;
+  message: string;
+  active: boolean;
+}
+
+export interface StudioUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
 }

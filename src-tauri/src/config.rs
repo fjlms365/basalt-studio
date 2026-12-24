@@ -360,6 +360,88 @@ pub async fn ensure_python_env_async(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledEngine {
+    pub name: String,
+    pub path: String,
+    pub version: String,
+    pub size_mb: u64,
+    pub is_active: bool,
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                total += dir_size_bytes(&p);
+            } else if let Ok(m) = e.metadata() {
+                total += m.len();
+            }
+        }
+    }
+    total
+}
+
+pub fn list_installed_engines(settings: &LauncherSettings) -> Vec<InstalledEngine> {
+    let mut results = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let active_lower = settings.engine_dir.to_lowercase();
+
+    let mut dirs = Vec::new();
+    let engines_root = app_data_dir().join("engines");
+    if let Ok(entries) = fs::read_dir(&engines_root) {
+        for e in entries.flatten() {
+            if e.path().is_dir() {
+                dirs.push(e.path());
+            }
+        }
+    }
+    let cur = PathBuf::from(&settings.engine_dir);
+    if cur.is_dir() {
+        dirs.push(cur);
+    }
+
+    for d in dirs {
+        let p_str = d.to_string_lossy().to_string();
+        let key = p_str.to_lowercase();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let name = d
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| p_str.clone());
+        let ver = crate::updater::detect_installed_version(&p_str);
+        let size_mb = dir_size_bytes(&d) / (1024 * 1024);
+        results.push(InstalledEngine {
+            name,
+            path: p_str,
+            version: ver,
+            size_mb,
+            is_active: key == active_lower,
+        });
+    }
+
+    results.sort_by(|a, b| b.is_active.cmp(&a.is_active).then_with(|| b.name.cmp(&a.name)));
+    results
+}
+
+pub fn delete_engine_dir(settings: &LauncherSettings, target_path: &str) -> Result<(), String> {
+    if target_path.eq_ignore_ascii_case(&settings.engine_dir) {
+        return Err("不能删除当前正在使用的引擎版本，请先切换到其他版本".into());
+    }
+    let engines_root = app_data_dir().join("engines");
+    let target = PathBuf::from(target_path);
+    if !target.starts_with(&engines_root) {
+        return Err("出于安全考虑，仅支持一键删除 BasaltStudio\\engines 内的托管版本".into());
+    }
+    fs::remove_dir_all(&target).map_err(|e| format!("删除目录失败: {}", e))?;
+    Ok(())
+}
+
 pub fn scan_models(settings: &LauncherSettings) -> Vec<ModelInfo> {
     let mut dirs = Vec::new();
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {

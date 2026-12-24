@@ -31,10 +31,20 @@ pub struct BasaltHealth {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BasaltLiveMetrics {
+    pub decode_tps: Option<f64>,
+    pub prefill_tps: Option<f64>,
+    pub active_slots: u32,
+    pub expert_hit_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SystemStatus {
     pub managed_running: bool,
     pub external_running: bool,
     pub health: BasaltHealth,
+    pub live: Option<BasaltLiveMetrics>,
     pub gpu: Option<GpuMetrics>,
     pub ram_used_gb: f64,
     pub ram_total_gb: f64,
@@ -106,9 +116,58 @@ pub async fn query_health(port: u16) -> BasaltHealth {
     }
 }
 
+pub async fn query_live_metrics(port: u16) -> Option<BasaltLiveMetrics> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(900))
+        .no_proxy()
+        .build()
+        .ok()?;
+    let url = format!("http://127.0.0.1:{}/metrics", port);
+    let resp = client.get(&url).send().await.ok()?;
+    let v: serde_json::Value = resp.json().await.ok()?;
+
+    let decode_tps = v
+        .pointer("/live/decode_tps")
+        .or_else(|| v.pointer("/decode_tps"))
+        .or_else(|| v.pointer("/last_request/decode_tps"))
+        .and_then(|n| n.as_f64())
+        .map(|x| (x * 10.0).round() / 10.0);
+
+    let prefill_tps = v
+        .pointer("/live/prefill_tps")
+        .or_else(|| v.pointer("/prefill_tps"))
+        .or_else(|| v.pointer("/last_request/prefill_tps"))
+        .and_then(|n| n.as_f64())
+        .map(|x| x.round());
+
+    let active_slots = v
+        .pointer("/live/active_slots")
+        .or_else(|| v.pointer("/slots/active"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0) as u32;
+
+    let expert_hit_pct = v
+        .pointer("/last_request/hit_pct")
+        .or_else(|| v.pointer("/experts/hit_pct"))
+        .and_then(|n| n.as_f64())
+        .map(|x| (x * 10.0).round() / 10.0);
+
+    Some(BasaltLiveMetrics {
+        decode_tps,
+        prefill_tps,
+        active_slots,
+        expert_hit_pct,
+    })
+}
+
 pub async fn collect_status(port: u16, managed_running: bool) -> SystemStatus {
     let health = query_health(port).await;
     let external_running = !managed_running && health.reachable;
+    let live = if health.loaded {
+        query_live_metrics(port).await
+    } else {
+        None
+    };
     let gpu = tokio::task::spawn_blocking(read_gpu_metrics).await.ok().flatten();
 
     let mut sys = System::new();
@@ -121,6 +180,7 @@ pub async fn collect_status(port: u16, managed_running: bool) -> SystemStatus {
         managed_running,
         external_running,
         health,
+        live,
         gpu,
         ram_used_gb: (used * 10.0).round() / 10.0,
         ram_total_gb: (total * 10.0).round() / 10.0,

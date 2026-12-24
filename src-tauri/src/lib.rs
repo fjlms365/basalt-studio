@@ -1,29 +1,37 @@
 mod config;
 mod metrics;
+mod models;
 mod process;
 mod updater;
 
 use config::{
-    check_env_diagnostics, ensure_python_env_async, find_basalt_python, load_settings,
-    save_settings, scan_models, sync_to_dsh, EnvDiagnostics, LauncherSettings, ModelInfo,
+    check_env_diagnostics, delete_engine_dir, ensure_python_env_async, find_basalt_python,
+    list_installed_engines, load_settings, save_settings, scan_models, sync_to_dsh, EnvDiagnostics,
+    InstalledEngine, LauncherSettings, ModelInfo,
 };
 use metrics::{collect_status, SystemStatus};
+use models::{
+    curated_catalog, default_models_dir, download_model_resumable, list_hf_basalt_files,
+    CatalogModel, HfBasaltFile,
+};
 use process::ProcessManager;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, State, WindowEvent,
 };
 use updater::{
-    check_update, detect_installed_version, download_and_install, install_from_local_zip,
-    probe_mirrors, MirrorResult, UpdateInfo,
+    check_studio_self_update, check_update, detect_installed_version, download_and_install,
+    install_from_local_zip, probe_mirrors, MirrorResult, StudioUpdateInfo, UpdateInfo,
 };
 
 pub struct AppState {
     pub settings: Mutex<LauncherSettings>,
     pub proc_mgr: Mutex<ProcessManager>,
+    pub dl_cancel: Arc<AtomicBool>,
 }
 
 #[tauri::command]
@@ -51,6 +59,54 @@ fn scan_local_models(state: State<'_, AppState>) -> Vec<ModelInfo> {
 fn get_installed_version(state: State<'_, AppState>) -> String {
     let dir = state.settings.lock().unwrap().engine_dir.clone();
     detect_installed_version(&dir)
+}
+
+#[tauri::command]
+fn get_installed_engines(state: State<'_, AppState>) -> Vec<InstalledEngine> {
+    let settings = state.settings.lock().unwrap().clone();
+    list_installed_engines(&settings)
+}
+
+#[tauri::command]
+fn remove_installed_engine(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let settings = state.settings.lock().unwrap().clone();
+    delete_engine_dir(&settings, &path)
+}
+
+#[tauri::command]
+fn get_curated_models() -> Vec<CatalogModel> {
+    curated_catalog()
+}
+
+#[tauri::command]
+async fn query_hf_models(repo: String, use_hf_mirror: bool) -> Result<Vec<HfBasaltFile>, String> {
+    list_hf_basalt_files(&repo, use_hf_mirror).await
+}
+
+#[tauri::command]
+async fn start_model_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    repo: String,
+    filename: String,
+    use_hf_mirror: bool,
+) -> Result<String, String> {
+    let cur_model = state.settings.lock().unwrap().model_path.clone();
+    let dest_dir = default_models_dir(&cur_model);
+    state.dl_cancel.store(false, Ordering::Relaxed);
+    let cancel = Arc::clone(&state.dl_cancel);
+    download_model_resumable(&app, &repo, &filename, dest_dir, use_hf_mirror, cancel).await
+}
+
+#[tauri::command]
+fn cancel_model_download(state: State<'_, AppState>) {
+    state.dl_cancel.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+async fn check_studio_update(state: State<'_, AppState>) -> Result<StudioUpdateInfo, String> {
+    let proxy = state.settings.lock().unwrap().github_proxy.clone();
+    check_studio_self_update(&proxy).await
 }
 
 #[tauri::command]
@@ -360,6 +416,7 @@ pub fn run() {
     let app_state = AppState {
         settings: Mutex::new(settings),
         proc_mgr: Mutex::new(ProcessManager::new()),
+        dl_cancel: Arc::new(AtomicBool::new(false)),
     };
 
     tauri::Builder::default()
@@ -394,6 +451,13 @@ pub fn run() {
             save_launcher_settings,
             scan_local_models,
             get_installed_version,
+            get_installed_engines,
+            remove_installed_engine,
+            get_curated_models,
+            query_hf_models,
+            start_model_download,
+            cancel_model_download,
+            check_studio_update,
             get_env_diagnostics,
             repair_python_env,
             get_status,
